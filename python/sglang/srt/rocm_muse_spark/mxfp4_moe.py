@@ -302,6 +302,27 @@ import threading as _threading
 _GFX1250_FINALIZE = _threading.local()
 # (packed rows, routing words per row) of a run_gfx1250_a8w4(routed_mx=...) call while it runs
 _GFX1250_DISPATCH = _threading.local()
+# MoE glue (moe_glue): one launch for the local routing and the expert-input quant / routed-MX scatter of top-8
+# batches up to aiter's small-batch route size, and the finalize with all slots' loads hoisted. Same arithmetic.
+GFX1250_MOE_GLUE = os.environ.get("SGLANG_ROCM_MUSE_GFX1250_MOE_GLUE", "0") == "1"  # opt-in, default off
+# {ids, local_start, num_local, routed, route} of a run_gfx1250_a8w4 call that takes the glue path, while it runs;
+# "route" holds aiter's route buffers between its (deferred) route call and its input-quant call
+_GFX1250_GLUE = _threading.local()
+_GLUE_TOPK = 8
+_GLUE_MAX_ROUTES = 2048  # aiter grouped_moe_gfx1250._FUSED_ROUTE_PSUM_MAX_NUMEL
+
+
+def glue_defers_routing(rows: int, topk_ids: torch.Tensor, topk_scores: torch.Tensor) -> bool:
+    """Whether a verify-SP ``sp_gather_routed_mx(mx=True)`` of ``rows`` rows can leave its routing-word unpack to
+    the glue launch of ``run_gfx1250_a8w4`` (``defer_side``)."""
+    return (
+        GFX1250_MOE_GLUE
+        and topk_ids.dim() == 2
+        and topk_ids.shape[1] == _GLUE_TOPK
+        and rows * _GLUE_TOPK <= _GLUE_MAX_ROUTES
+        and topk_ids.dtype == torch.int32
+        and topk_scores.dtype == torch.float32
+    )
 
 
 def _install_gfx1250_gather_hook():
@@ -315,6 +336,70 @@ def _install_gfx1250_gather_hook():
         return
     orig = mk.flydsl_moe_gather_reduce
     orig_quant = kernels.flydsl_moe_fused_quant_preshuffle
+    orig_route = mk.fused_route_psum_remap
+
+    def route_psum(topk_ids, experts, max_m, tile_m):
+        glue = getattr(_GFX1250_GLUE, "ctx", None)
+        if glue is None:
+            return orig_route(topk_ids, experts, max_m, tile_m)
+        # A glue call: aiter holds the global ids here (no EP mask). Only the route buffers are made; the glue
+        # launch at aiter's input quant fills them from the global ids, before either GEMM reads them.
+        token_num, topk = topk_ids.shape
+        if (
+            glue["route"] is not None
+            or (token_num, topk) != tuple(glue["ids"].shape)
+            or int(experts) != glue["num_local"]
+        ):
+            raise RuntimeError("Muse MoE glue: unexpected aiter route call")
+        dev = topk_ids.device
+        t2r = torch.empty(token_num * topk, dtype=torch.int32, device=dev)
+        masked_m = torch.empty(int(experts), dtype=torch.int32, device=dev)
+        psum = torch.empty(int(experts), dtype=torch.int32, device=dev)
+        glue["route"] = (t2r, psum, masked_m, int(tile_m))
+        return masked_m, t2r.view(token_num, topk), psum
+
+    def glue_quant(glue, grouped_in, E, max_m, kw):
+        from sglang.srt.rocm_muse_spark import moe_glue
+
+        t2r, psum, masked_m, align_m = glue["route"]
+        routed = glue["routed"]
+        rows = kw.get("topids_to_rows")
+        if (
+            E != 1
+            or kw.get("quant_mode") != "fp8"
+            or rows is None
+            or rows.data_ptr() != t2r.data_ptr()
+            or kw.get("source_topk", 0) != _GLUE_TOPK
+            or (kw.get("prequantized_scale") is None) != (routed is None)
+            or any(
+                kw.get(key) is not None
+                for key in (
+                    "masked_m",
+                    "row_starts",
+                    "out_payload",
+                    "out_scale",
+                    "row_to_token",
+                    "ep_psum_params",
+                    "num_valid_routes",
+                )
+            )
+            or kw.get("row_major_scale")
+            or kw.get("payload_preshuffled")
+        ):
+            raise RuntimeError("Muse MoE glue: unexpected aiter input-quant call")
+        glue["route"] = None
+        glue["used"] = True
+        k = grouped_in.shape[-1]
+        if routed is None:
+            return moe_glue.route_quant_scatter(
+                grouped_in.reshape(-1, k), glue["ids"], glue["local_start"], glue["num_local"], max_m,
+                align_m, kw["wmma_rep"], t2r, psum, masked_m,
+            )  # fmt: skip
+        packed, idw, scw, scores32, count = routed
+        return moe_glue.route_scatter_mx(
+            packed, idw, scw, glue["ids"], scores32, count, glue["local_start"], glue["num_local"], max_m,
+            align_m, kw["wmma_rep"], k, t2r, psum, masked_m,
+        )  # fmt: skip
 
     def gather_reduce(
         grouped_out, topids_to_rows, gather_w, out=None, num_valid_tokens=None, **kw
@@ -329,11 +414,19 @@ def _install_gfx1250_gather_hook():
                 num_valid_tokens=num_valid_tokens,
                 **kw,
             )
-        _finalize_rows(grouped_out, topids_to_rows, out, *ctx)
+        if getattr(_GFX1250_FINALIZE, "glue", False):
+            from sglang.srt.rocm_muse_spark import moe_glue
+
+            moe_glue.finalize_rows(grouped_out, topids_to_rows, out, *ctx)
+        else:
+            _finalize_rows(grouped_out, topids_to_rows, out, *ctx)
         _GFX1250_FINALIZE.pushed = ctx[-1] is not None
         return out
 
     def quant_preshuffle(grouped_in, E, max_m, **kw):
+        glue = getattr(_GFX1250_GLUE, "ctx", None)
+        if glue is not None and glue["route"] is not None:
+            return glue_quant(glue, grouped_in, E, max_m, kw)
         routed = getattr(_GFX1250_DISPATCH, "ctx", None)
         # Only aiter's input scatter of a routed-MX dispatch: contiguous grouped rows of a prequantized fp8 payload
         # read per route (every other caller, and every other form of this call, keeps aiter's kernel).
@@ -369,6 +462,7 @@ def _install_gfx1250_gather_hook():
 
     mk.flydsl_moe_gather_reduce = gather_reduce
     kernels.flydsl_moe_fused_quant_preshuffle = quant_preshuffle
+    mk.fused_route_psum_remap = route_psum
     mk._muse_gfx1250_hooked = True
 
 
@@ -573,7 +667,32 @@ def run_gfx1250_a8w4(
         quantized = (u8[:, :k].view(torch.float8_e4m3fn), u8[:, k : k + k // 32])
     ids32 = ids.to(torch.int32).contiguous()
     route_ids = ids32
-    if (
+    # routed_mx[4]: the routing words are still packed (sp_gather_routed_mx(defer_side=True))
+    deferred = routed_mx is not None and len(routed_mx) > 4 and routed_mx[4] is not None
+    glue = (
+        GFX1250_MOE_GLUE
+        and ids32.dim() == 2
+        and ids32.shape[1] == _GLUE_TOPK
+        and ids32.numel() <= min(_FUSED_ROUTE_PSUM_MAX_NUMEL, _GLUE_MAX_ROUTES)
+        and (quantized is None or routed_mx is not None)
+        and num_local_tokens is None
+        and (not deferred or (ids.dtype == torch.int32 and scores.dtype == torch.float32))
+    )
+    if deferred and not glue:
+        from sglang.srt.rocm_muse_spark.sequence_parallel import unpack_routed_side
+
+        count, local_experts = routed_mx[4]
+        local = unpack_routed_side(
+            routed_mx[0], ids, scores, count, local_experts, routed_mx[1], routed_mx[2], experts.expert_hidden_size
+        )  # fmt: skip
+        routed_mx = (*routed_mx[:3], local)
+        ids32 = ids.to(torch.int32).contiguous()
+        route_ids = ids32
+    if glue:
+        # aiter takes the global ids (no EP mask) and the glue launch routes them to this rank's experts in place of
+        # aiter's route launch (and of the local-id / routing-word unpack launch before it).
+        mask = None
+    elif (
         ids32.numel() <= _FUSED_ROUTE_PSUM_MAX_NUMEL
         and (quantized is None or routed_mx is not None)
         and num_local_tokens is None
@@ -604,7 +723,26 @@ def run_gfx1250_a8w4(
         push,
     )
     _GFX1250_FINALIZE.pushed = False
+    _GFX1250_FINALIZE.glue = GFX1250_MOE_GLUE and ids32.dim() == 2 and ids32.shape[1] == _GLUE_TOPK
     _GFX1250_DISPATCH.ctx = None if routed_mx is None else routed_mx[:3]
+    _GFX1250_GLUE.ctx = (
+        {
+            "ids": ids32,
+            "local_start": int(local_start),
+            "num_local": experts.num_local_experts,
+            # (rows, id words, score words, scores, expert-load count): the glue launch also unpacks the rows'
+            # ids / scores (the same values again when sp_gather_routed_mx already did) and, when it deferred that,
+            # counts their routes
+            "routed": None
+            if routed_mx is None
+            else (
+                routed_mx[0], routed_mx[1], routed_mx[2], scores32, routed_mx[4][0] if deferred else None
+            ),
+            "route": None,
+        }
+        if glue
+        else None
+    )
     try:
         a1_scale, out_dtype = None, None
         if quantized is not None:
@@ -627,7 +765,10 @@ def run_gfx1250_a8w4(
             dtype=out_dtype,
             num_local_tokens=num_local_tokens,
         )
+        if glue and not _GFX1250_GLUE.ctx.get("used"):
+            raise RuntimeError("Muse MoE glue: aiter did not take its small-batch route + input quant")
     finally:
         _GFX1250_FINALIZE.ctx = None
         _GFX1250_DISPATCH.ctx = None
+        _GFX1250_GLUE.ctx = None
     return out

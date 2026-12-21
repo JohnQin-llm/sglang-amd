@@ -325,6 +325,15 @@ _MUSE_EXTEND_FP8_MIN_Q = 256
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
+# Opt-in knobs (default off = stock): split counts of the small-batch verify attention kernels, applied only
+# while num_seqs <= SGLANG_MUSE_VERIFY_SPLITS_MAX_SEQS. Full layers: gqa_verify_splitkv_2kv (stock pick_splits_v2 = 256
+# at 1 request, whose 256-way deferred merge costs ~17 us); sliding layers: swa_verify_splitkv (stock 16 // kv_scale).
+_MUSE_VERIFY_FULL_SPLITS = int(os.environ.get("SGLANG_MUSE_VERIFY_FULL_SPLITS", "0"))
+_MUSE_VERIFY_SWA_SPLITS = int(os.environ.get("SGLANG_MUSE_VERIFY_SWA_SPLITS", "0"))
+_MUSE_VERIFY_SPLITS_MAX_SEQS = int(os.environ.get("SGLANG_MUSE_VERIFY_SPLITS_MAX_SEQS", "1"))
+# "0": full layers at <= MAX_SEQS requests use the exact BF16 QK/PV form of the pair kernel instead of FP8 Q/P
+# (as fast at 128 splits, and closer to the FP32 reference); unset = stock (SGLANG_ROCM_MUSE_VERIFY_FP8).
+_MUSE_VERIFY_FULL_FP8_SMALL = os.environ.get("SGLANG_MUSE_VERIFY_FULL_FP8_SMALL", "")
 _muse_verify_v2_logged: set = set()
 
 
@@ -468,7 +477,12 @@ def _muse_verify_attention(
                 swa_verify_splitkv(
                     q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k, None,
                     softmax_scale, True, window_size, block_table, softcap,
-                    None, k_descale, v_descale, num_splits=16 // kv_scale,
+                    None, k_descale, v_descale,
+                    num_splits=(
+                        _MUSE_VERIFY_SWA_SPLITS
+                        if _MUSE_VERIFY_SWA_SPLITS and num_seqs <= _MUSE_VERIFY_SPLITS_MAX_SEQS
+                        else 16 // kv_scale
+                    ),
                     defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested,
                 ),
                 v_descale,
@@ -514,19 +528,25 @@ def _muse_verify_attention(
         return True
     if "full_v2" in kernels and num_kv_heads in (2, 4) and k.stride() == v.stride():
         splits = pick_splits_v2(num_seqs, pairs=num_kv_heads // 2)
+        full_fp8 = "full_v2_fp8" in kernels
+        if num_seqs <= _MUSE_VERIFY_SPLITS_MAX_SEQS:
+            if _MUSE_VERIFY_FULL_SPLITS:
+                splits = _MUSE_VERIFY_FULL_SPLITS
+            if _MUSE_VERIFY_FULL_FP8_SMALL in ("0", "1"):
+                full_fp8 = _MUSE_VERIFY_FULL_FP8_SMALL == "1"
         if num_seqs not in _muse_verify_v2_logged:
             _muse_verify_v2_logged.add(num_seqs)
             logger.info(
                 "Muse verify v2 full layers: num_seqs=%d mode=%s splits=%d",
                 num_seqs,
-                "fp8" if "full_v2_fp8" in kernels else "exact",
+                "fp8" if full_fp8 else "exact",
                 splits,
             )
         _defer_or_merged(
             gqa_verify_splitkv_2kv(
                 q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale,
                 splits=splits, defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested,
-                fp8="full_v2_fp8" in kernels,
+                fp8=full_fp8,
             ),
             v_descale,
         )  # fmt: skip

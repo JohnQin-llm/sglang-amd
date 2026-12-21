@@ -14,6 +14,8 @@ import logging
 import torch
 
 from sglang.kernels.ops.moe.router_pooler_topk import (
+    FP8_JOINT_GFX1250,
+    FP8_JOINT_GFX1250_MAX_M,
     FP8_JOINT_MAX_M,
     FP8_JOINT_MIN_M,
     joint_router_pooler_applies,
@@ -36,9 +38,12 @@ JOINT_ROUTER_POOLER = envs.SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER.get()
 JOINT_POOLER_FP8 = (
     JOINT_ROUTER_POOLER
     and envs.SGLANG_ROCM_MUSE_DENSE_FP8.get()
-    and not (
-        torch.cuda.is_available()
-        and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+    and (
+        FP8_JOINT_GFX1250  # opt-in: the FP8 pooler copy for the gfx1250 FP8 joint form (<= 16 rows)
+        or not (
+            torch.cuda.is_available()
+            and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+        )
     )
 )
 _JOINT_ROWS = (8, 16, 24)

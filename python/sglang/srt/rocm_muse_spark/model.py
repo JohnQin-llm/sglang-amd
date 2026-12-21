@@ -421,6 +421,13 @@ _FINALIZE_PUSH_MAX_BYTES = 1 << 20
 # weight copies through aiter's CK GEMM from each weight's own minimum width (kernels/ops/gemm/fp8_prefill_gemm);
 # the O projection's copy and the pooler / unpooler copies exist for this path only.
 _PREFILL_DENSE_FP8 = _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
+# opt-in: gfx1250 FP8 joint router / pooler at <= 16 verify rows (SGLANG_MUSE_FP8_JOINT_GFX1250=1): the attention
+# boundary also emits the FFN input's per-row FP8 copy for its pooler tiles; nothing else switches to FP8.
+_FP8_JOINT_GFX1250 = (
+    router_pooler.FP8_JOINT_GFX1250
+    and router_pooler.JOINT_POOLER_FP8
+    and mxfp4_moe._is_gfx1250()
+)
 _PREFILL_FP8_PRESHUFFLE = (
     _PREFILL_DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
 )
@@ -1291,6 +1298,7 @@ class MuseSpark1xMoE(nn.Module):
                 routed_mx, topk_ids, topk_scores = sp_gather_routed_mx(
                     expert_input, topk_ids, topk_scores, rows, self.expert_load_verify, mx=True,
                     local_experts=(self.local_expert_start, self.num_local_experts),
+                    defer_side=mxfp4_moe.glue_defers_routing(rows, topk_ids, topk_scores),
                 )  # fmt: skip
                 expert_input = None
             else:
@@ -1696,12 +1704,18 @@ class MuseSpark1xDecoderLayer(nn.Module):
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
         if (
-            _DENSE_FP8
+            (_DENSE_FP8 or _FP8_JOINT_GFX1250)
             and self.is_moe_layer
             and (
                 (
                     sp is None
-                    and 0 < attn_output.shape[0] <= router_pooler.FP8_JOINT_MAX_M
+                    and 0
+                    < attn_output.shape[0]
+                    <= (
+                        router_pooler.FP8_JOINT_MAX_M
+                        if _DENSE_FP8
+                        else router_pooler.FP8_JOINT_GFX1250_MAX_M
+                    )
                     and (forward_batch.forward_mode.is_decode() or target_verify)
                 )
                 or (
