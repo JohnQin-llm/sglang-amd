@@ -60,6 +60,15 @@ CONFIGS = {
     64: (64, 128, 1, 4, 3),
     128: (64, 128, 1, 4, 3, 128),
 }
+# Per-N overrides of CONFIGS. TP4 head shard [50512, 8192] (target lm_head, FP32 out, and the DFlash candidate
+# logits, BF16 out) at 17-64 rows: 128-column tiles with the row tile set to the bucket. Still SK 1, so the K order
+# and the output are bitwise those of CONFIGS.
+N_CONFIGS = {
+    50512: {
+        32: (128, 128, 1, 4, 3, 32),
+        64: (128, 128, 1, 4, 3, 64),
+    },
+}
 # [25256, 8192] per TP8 rank: a 128-row tile reads the weight once at 128 rows; there the head is BF16-compute-bound.
 MAX_M = 128
 # 129..512 rows (wide verify), FP32 out: aiter's FlyDSL gfx1250 a16w16 GEMM. For [25256, 8192] per TP8 rank it is
@@ -91,6 +100,11 @@ def _bm(m: int) -> int:
     return max(16, 1 << (m - 1).bit_length())
 
 
+def _cfg(m: int, n: int):
+    b = _bm(m)
+    return N_CONFIGS.get(n, {}).get(b) or CONFIGS[b]
+
+
 def applies(x: torch.Tensor, w: torch.Tensor) -> bool:
     return (
         x.dim() == 2
@@ -101,7 +115,7 @@ def applies(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.stride(0) == w.shape[1]
         and x.shape[1] == w.shape[1]
         and _bm(x.shape[0]) in CONFIGS
-        and w.shape[1] % (CONFIGS[_bm(x.shape[0])][1] * CONFIGS[_bm(x.shape[0])][2])
+        and w.shape[1] % (_cfg(x.shape[0], w.shape[0])[1] * _cfg(x.shape[0], w.shape[0])[2])
         == 0
     )
 
@@ -133,7 +147,7 @@ def lmhead_fp32(
         from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 
         return gemm_a16w16(x, w, dtype=out_dtype, **_MID_CONFIG)
-    cfg = cfg or CONFIGS[_bm(m)]
+    cfg = cfg or _cfg(m, n)
     bn, bk, sk, warps, stages = cfg[:5]
     # Row tile: optional 6th entry; 64 by default (larger M then re-reads the weight once per 64-row tile).
     bm = cfg[5] if len(cfg) > 5 else min(_bm(m), 64)

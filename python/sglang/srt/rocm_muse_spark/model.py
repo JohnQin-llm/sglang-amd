@@ -92,6 +92,7 @@ from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
     mxfp4_moe,
     router_pooler,
+    sharded_proj,
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
     FUSED_QKV_CACHE,
@@ -1283,6 +1284,10 @@ class MuseSpark1xMoE(nn.Module):
             x_fp8=x_fp8,
             prefill_fp8=prefill_fp8,
             defer_norm=defer_norm,
+            sharded=sharded_proj.ENABLED
+            and sharded_proj.route_applies(
+                self, hidden_states, sp, x_fp8, prefill_fp8, defer_norm
+            ),
         )
         rows = topk_ids.shape[0] if sp is None else sp.padded
         use_a4w4 = self.uses_a4w4(rows, target_verify)
@@ -1433,10 +1438,12 @@ class MuseSpark1xMoE(nn.Module):
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         prefill_fp8: bool = False,
         defer_norm: bool = False,
+        sharded: bool = False,
     ):
         """Router top-k, the expert input (pooler + pre-expert norm) of these rows and, when ``quantize_a4`` and
         the shared epilogue runs, that input's compact A4 MXFP4 form (else None). ``x_fp8`` / ``prefill_fp8`` as in
-        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it)."""
+        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it).
+        ``sharded``: the joint router / pooler runs with the pooler sharded over TP (``sharded_proj``)."""
         if (
             router_pooler.SHARED_ROUTER_POOLER
             and _USE_ROUTER_GEMV
@@ -1456,7 +1463,7 @@ class MuseSpark1xMoE(nn.Module):
                 else None
             )
             return router_pooler.route_with_shared_pooler(
-                self, hidden_states, quant_out=quant_out, x_fp8=x_fp8
+                self, hidden_states, quant_out=quant_out, x_fp8=x_fp8, sharded=sharded
             )
         router_logits = self._router_logits(hidden_states)
         topk_scores, topk_ids = self._routing_op().forward(
@@ -1735,6 +1742,23 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 stream, attn_output, branch_dtype=torch.bfloat16
             )
         if (
+            sharded_proj.ENABLED
+            and sp is None
+            and self.is_moe_layer
+            and ffn_input_fp8 is None
+            and self._can_shard_unpool_boundary(
+                ffn_input, ffn_boundary, prefill_fp8, pre_norm_dtype
+            )
+        ):
+            # Sharded unpooler: each TP rank projects its column block; the gather runs inside the boundary kernel.
+            expert_output = self.mlp(
+                ffn_input, skip_post_expert_proj=True, target_verify=target_verify
+            )
+            next_attn_input, stream = sharded_proj.unpool_boundary(
+                self.mlp, expert_output, stream, ffn_boundary, pre_norm_dtype
+            )
+            return stream, next_attn_input, None
+        if (
             sp is None
             and _FUSED_UNPOOL_BOUNDARY
             and self._can_fuse_unpool_boundary(ffn_input, ffn_boundary)
@@ -1846,6 +1870,29 @@ class MuseSpark1xDecoderLayer(nn.Module):
         if sp is None:
             return attn.qkv_proj.small_m_fp8_weight
         return attn.ulysses_qkv_fp8 if ulysses_prepared(attn) else None
+
+    def _can_shard_unpool_boundary(
+        self,
+        x: torch.Tensor,
+        boundary: FusedPostNormResidualPreNorm | None,
+        prefill_fp8: bool,
+        pre_norm_dtype: torch.dtype | None,
+    ) -> bool:
+        """The sharded unpooler + FFN boundary replaces exactly the stock route at these rows: the fused unpooler
+        boundary (M <= 16) or the row-major unpooler GEMM + the Triton boundary kernel (M 17..128)."""
+        if boundary is None or _TLX_BOUNDARY_NORM or _DENSE_FP8:
+            return False
+        m = x.shape[0]
+        if m <= 16:
+            fused = _FUSED_UNPOOL_BOUNDARY and self._can_fuse_unpool_boundary(x, boundary)
+            return fused and sharded_proj.unpool_applies(
+                self.mlp, x, boundary, prefill_fp8, True
+            )
+        return (
+            _DENSE_TILED
+            and pre_norm_dtype in (None, torch.bfloat16)
+            and sharded_proj.unpool_applies(self.mlp, x, boundary, prefill_fp8, False)
+        )
 
     def _can_fuse_unpool_boundary(
         self, x: torch.Tensor, boundary: FusedPostNormResidualPreNorm | None
@@ -2539,6 +2586,8 @@ class MuseSparkTextForCausalLM(nn.Module):
         if router_pooler.JOINT_ROUTER_POOLER:
             for moe in moe_layers:
                 router_pooler.prepare_joint_router_pooler(moe)
+            if sharded_proj.ENABLED:
+                sharded_proj.prepare_layers(moe_layers)
         if _TLX_ROUTER_GEMM:
             for moe in moe_layers:
                 if moe.router_in_fp32:
@@ -2562,6 +2611,21 @@ class MuseSparkTextForCausalLM(nn.Module):
                 len(moe_layers),
             )
             self.expert_placement = ExpertPlacement(moe_layers)
+            # every layer shares the expert shapes, so one layer builds the prefill variants for all
+            warm = next(
+                (
+                    m
+                    for m in moe_layers
+                    if getattr(m.experts, "gfx1250_a8w4", None) is not None
+                ),
+                None,
+            )
+            if warm is not None:
+                secs = mxfp4_moe.warmup_gfx1250_a8w4(
+                    warm, _post_expert_norm_args(warm.post_expert_norm)
+                )
+                if secs:
+                    logger.info("Muse gfx1250 A8W4 MoE warm-up: %.2f s", secs)
         elif mxfp4_moe.A4W4_ENABLED:
             experts = [
                 module

@@ -772,3 +772,78 @@ def run_gfx1250_a8w4(
         _GFX1250_DISPATCH.ctx = None
         _GFX1250_GLUE.ctx = None
     return out
+
+
+# Expert-batch rows warmed at load (comma list; "" or "0" = off). aiter builds each fused-MoE variant (tile config,
+# input form) on its first call, which otherwise lands in a live prefill: ~1.9 s on a server's first 16K-row chunk,
+# ~70 ms on its first 2048-row one. Rows >= SP_MIN_TOKENS take the SP prefill form (packed MXFP8 rows + EP mask),
+# smaller ones the plain BF16 form; decode / verify widths are compiled by the CUDA-graph capture already. The
+# default covers the default tile (<= 1024 rows; aiter's input quant switches kernels below ~300 rows), the CSV's
+# prefill rows (2048..16384, 1025+ plain), and a row count that is not a multiple of 16 per form (Triton specializes
+# integer arguments on divisibility by 16).
+_MOE_WARMUP_ROWS = os.environ.get(
+    "SGLANG_ROCM_MUSE_GFX1250_MOE_WARMUP", "264,512,520,1536,2048,2056,4096,8192,16384"
+)
+
+
+@torch.no_grad()
+def warmup_gfx1250_a8w4(moe, norm_args) -> float:
+    """One dummy expert batch per ``_MOE_WARMUP_ROWS`` entry through ``run_gfx1250_a8w4`` in the form the serving
+    path uses at that width, so the kernels are built before the first request. ``moe``: a MuseSpark1xMoE whose
+    experts ran ``prepare_gfx1250_a8w4_weights``; ``norm_args``: its (post-expert norm weight, gain, has_norm).
+    Rank-local (no collectives); outputs are discarded. Returns the seconds spent."""
+    import time
+
+    import triton
+
+    from sglang.srt.rocm_muse_spark.sequence_parallel import (
+        SP_MIN_TOKENS,
+        _routed_mx_pack_kernel,
+    )
+
+    rows_list = sorted(
+        {int(s) for s in _MOE_WARMUP_ROWS.replace(" ", "").split(",") if s and int(s) > 0}
+    )
+    experts = moe.experts
+    if not rows_list or getattr(experts, "gfx1250_a8w4", None) is None:
+        return 0.0
+    norm_weight, gain, has_norm = norm_args
+    if not has_norm or norm_weight is None:
+        return 0.0
+    t0 = time.perf_counter()
+    k = experts.expert_hidden_size
+    dev = experts.gfx1250_a8w4[0].device
+    topk = moe.top_k
+    pre = getattr(moe, "pre_expert_norm", None)
+    eps = moe.post_expert_norm.eps
+    gen = torch.Generator(device=dev).manual_seed(0)
+    for rows in rows_list:
+        # every expert gets rows: route r takes experts r*topk .. r*topk+topk-1 (mod E), equal scores
+        r = torch.arange(rows, device=dev, dtype=torch.int32)[:, None] * topk
+        ids = ((r + torch.arange(topk, device=dev, dtype=torch.int32)) % moe.num_experts).to(torch.int32)
+        scores = torch.full((rows, topk), 1.0 / topk, device=dev, dtype=torch.float32)
+        x = torch.randn(rows, k, device=dev, dtype=torch.bfloat16, generator=gen)
+        if rows >= SP_MIN_TOKENS and GFX1250_SP_MX_GATHER:
+            # the SP prefill dispatch: the rows packed as sp_gather_routed_mx(mx=True, norm=...) packs them
+            # (the gather itself is an identity on one rank's rows)
+            idw = ids[0].numel() * ids.element_size() // 4
+            scw = scores[0].numel() * scores.element_size() // 4
+            width = k // 4 + k // 64 + 2 * idw + 2 * scw
+            packed = torch.empty((rows, width), dtype=torch.int32, device=dev)
+            norm = pre is not None
+            w = pre._get_effective_weight() if norm else x
+            _routed_mx_pack_kernel[(rows,)](
+                x, ids.view(torch.int32), scores.view(torch.int32), packed, w,
+                pre.eps if norm else 0.0, k, idw, scw, norm, num_warps=4,
+            )  # fmt: skip
+            run_gfx1250_a8w4(
+                None, scores, ids, experts, moe.local_expert_start, norm_weight, eps,
+                gain, routed_mx=(packed, idw, scw, None),
+            )  # fmt: skip
+        else:
+            run_gfx1250_a8w4(
+                x, scores, ids, experts, moe.local_expert_start, norm_weight, eps, gain
+            )  # fmt: skip
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    return time.perf_counter() - t0

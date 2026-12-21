@@ -26,6 +26,13 @@ from triton.language.extra import libdevice
 from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import CONFIGS as _LMHEAD_CONFIGS
 from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import _bm as _lmhead_bm
 
+try:  # per-N head configs (TP4 head shard, N 50512): the same launch config as lmhead_fp32 for this shard
+    from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import _cfg as _lmhead_cfg
+except ImportError:  # 12-15 file
+
+    def _lmhead_cfg(m: int, n: int):
+        return _LMHEAD_CONFIGS[_lmhead_bm(m)]
+
 
 @triton.jit
 def _lmhead_proj_partial(
@@ -88,7 +95,7 @@ def lmhead_proj_applies(x: torch.Tensor, w: torch.Tensor, wp: torch.Tensor) -> b
     bm = _lmhead_bm(x.shape[0])
     if bm not in _LMHEAD_CONFIGS or x.shape[0] > 64:
         return False
-    bn, bk, sk = _LMHEAD_CONFIGS[bm][:3]
+    bn, bk, sk = _lmhead_cfg(x.shape[0], w.shape[0])[:3]
     return sk == 1 and x.shape[1] % bk == 0
 
 
@@ -97,7 +104,7 @@ def lmhead_proj(x: torch.Tensor, w: torch.Tensor, wp: torch.Tensor):
     ``lmhead_fp32(x, w, out_dtype=torch.bfloat16)`` bit for bit."""
     m, k = x.shape
     n, npj = w.shape[0], wp.shape[0]
-    cfg = _LMHEAD_CONFIGS[_lmhead_bm(m)]
+    cfg = _lmhead_cfg(m, n)
     bn, bk, sk, warps, stages = cfg[:5]
     assert sk == 1
     bm = cfg[5] if len(cfg) > 5 else min(_lmhead_bm(m), 64)
