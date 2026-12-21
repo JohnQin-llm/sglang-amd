@@ -83,7 +83,8 @@ Code defaults that differ from 0 / unset:
 ### Opt-in knobs not served
 
 - `SGLANG_MUSE_NO_DEAD_EVENTS`: drops GPU event records nothing waits on.
-- `SGLANG_MUSE_PREP_TRIM`: two replay-prep trims, still in its serving gate.
+- `SGLANG_MUSE_PREP_TRIM`: two replay-prep trims. Not recommended; leave it off. It gave no measurable gain, and it
+  is suspected of changing greedy tokens. The code stays in the branch, off by default.
 - `SGLANG_MUSE_FP8_JOINT_GFX1250`: the FP8 joint router / pooler at up to 16 rows. It changes numerics.
 - `SGLANG_MUSE_SHARDED_PROJ_EXACT=1`: test mode.
 - `SGLANG_MUSE_OPLOG`: a debug-only per-rank log of two decode steps' eager ops.
