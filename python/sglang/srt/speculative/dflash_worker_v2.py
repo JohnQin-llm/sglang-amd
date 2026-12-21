@@ -10,6 +10,7 @@ from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
     rebuild_compact_draft_req_to_token_func,
+    rebuild_compact_draft_req_to_token_fused_func,
 )
 from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
@@ -38,6 +39,9 @@ from sglang.srt.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.lora.layers import unwrap_lora_layer
+from sglang.kernels.ops.sampling.softcap_row_argmax import merge_row_argmax_shards
+from sglang.kernels.ops.speculative.dflash_verify_commit import dflash_verify_commit
+from sglang.srt.managers import overlap_utils as _overlap_utils
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -46,6 +50,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
+    batch_prefix_valid_fp8,
     layer_window_locs,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -93,6 +98,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative import muse_oplog as _muse_oplog
 from sglang.srt.speculative.dflash_sparse_verify import (
     DFlashSparseVerify,
     SparseSupport,
@@ -291,6 +297,26 @@ class _DflashDraftSampler:
         self.out[:n].copy_(selected.view(-1))
 
 
+def _is_normalized_embedding(module) -> bool:
+    """Muse's get_input_embeddings(): norm(embed_tokens(ids)) (muse_spark_omni._NormalizedEmbedding)."""
+    return (
+        type(module).__name__ == "_NormalizedEmbedding"
+        and isinstance(getattr(module, "_embedding", None), torch.nn.Module)
+        and isinstance(getattr(module, "_norm", None), torch.nn.Module)
+    )
+
+
+@torch.no_grad()
+def normalized_embedding_rows(weight: torch.Tensor, norm, rows: int = 4096) -> torch.Tensor:
+    """In place, each row of the gathered full table as a normalized vocab-parallel lookup returns it: the owner's
+    row summed with the other ranks' zeros (+ 0.0: a -0.0 becomes +0.0, as in that all-reduce), then ``norm``
+    (row-wise; the result of each row does not depend on the rows beside it)."""
+    for start in range(0, weight.shape[0], rows):
+        block = weight[start : start + rows]
+        block.copy_(norm(block + 0.0))
+    return weight
+
+
 def _resolve_dflash_embedding_module(draft_model, target_model):
     with draft_model_scope():
         if getattr(draft_model, "is_nemotron_35_draft", False):
@@ -351,6 +377,40 @@ def _selector_lattice(draft_model, block_hidden, anchor_token_ids):
 # Candidates, lattice scores, tokens and q equal the stock chain bit for bit; the projection is an in-order FP32 sum
 # (hipBLASLt's split-K order differs, same error vs FP64), identical on every rank.
 _MUSE_DRAFT_SELECT_GFX1250 = os.environ.get("SGLANG_MUSE_DRAFT_SELECT_GFX1250", "0") == "1"
+# Decode draft prep: the compact draft lengths + suffix starts (10 small torch launches) folded into one chunked
+# compact req->token rebuild launch (integer arithmetic, bitwise; kernels/ops/speculative/cache_locs.py).
+_MUSE_COMPACT_REBUILD_FUSED = os.environ.get("SGLANG_MUSE_COMPACT_REBUILD_FUSED", "0") == "1"
+# Decode target-hidden -> draft KV commit: the per-layer FP8 prefix-valid writes (one launch per draft layer) as one
+# multi-layer launch (same per-element arithmetic; memory_pool.batch_prefix_valid_fp8).
+_MUSE_SET_KV_ONE_LAUNCH = os.environ.get("SGLANG_MUSE_SET_KV_ONE_LAUNCH", "0") == "1"
+# Greedy verify commit (HIP): the cross-rank argmax merge, the accept / bonus and the FutureMap publish / stash
+# scatters in one launch (kernels/ops/speculative/dflash_verify_commit.py) writing into relay buffers the FutureMap
+# adopts; publish / stash skip their scatter only while the accept outputs are the kernel's, unmodified.
+_MUSE_VERIFY_COMMIT_FUSED = os.environ.get("SGLANG_MUSE_VERIFY_COMMIT_FUSED", "0") == "1"
+# With the fused verify commit: the draft fc slice of the target hidden (TP-split context projection) runs before the
+# accept and rides the argmax all-gather ([fc slice | argmax rows] per rank, one exchange instead of two); the commit
+# kernel's extra programs unpack the fc slices feature-major (the copy all_gather(dim=-1) made). Same bytes.
+_MUSE_ONE_GATHER = os.environ.get("SGLANG_MUSE_ONE_GATHER", "0") == "1"
+# With SGLANG_MUSE_ONE_GATHER: the fc slice's split-K partial sum rides in the argmax final launch (same bits, one
+# launch less) where both take their two-launch paths.
+_MUSE_ONE_GATHER_MERGE = _MUSE_ONE_GATHER and (
+    os.environ.get("SGLANG_MUSE_ONE_GATHER_MERGE", "0") == "1"
+)
+# Result D2H: the accepted tokens [bs, block] (int64) and accept lengths [bs] (int32) share one buffer, back to back,
+# so the scheduler's copy to host is one copy instead of two (GenerationBatchResult.packed_d2h).
+_MUSE_ONE_D2H = os.environ.get("SGLANG_MUSE_ONE_D2H", "0") == "1"
+# Decode draft prep: reuse one device scalar per draft token count for the draft batch's num_token_non_padded
+# (read-only downstream: the graph runner copies it into its static slot) instead of a torch.full per step.
+_MUSE_DRAFT_PREP_FOLD = os.environ.get("SGLANG_MUSE_DRAFT_PREP_FOLD", "0") == "1"
+# Decode draft block embedding from a gathered full table (the DP-attention path's, on under plain TP too): one lookup
+# instead of the vocab-parallel lookup + TP all-reduce. The all-reduce adds exact zeros to the owning rank's row, so
+# the rows are equal unless the table holds -0.0 (logged at init). Costs vocab x hidden BF16 per GPU (3.3 GB here).
+_MUSE_DRAFT_FULL_EMBED = os.environ.get("SGLANG_MUSE_DRAFT_FULL_EMBED", "0") == "1"
+# Replay-prep trim (SGLANG_MUSE_PREP_TRIM): the selector draft sampler's uniforms are drawn outside the draft graph,
+# eagerly and only for a step with a sampled (non-greedy) row. An in-graph uniform_() registers the generator with the
+# graph, so every replay paid PyTorch's seed/offset prologue (two fill launches) plus the draw, all unused when every
+# row is greedy (the greedy mask selects the argmax; the uniforms are not read).
+_MUSE_PREP_TRIM = os.environ.get("SGLANG_MUSE_PREP_TRIM", "0") == "1"
 
 
 def _gfx1250_select_static_ok(draft_model) -> bool:
@@ -482,6 +542,8 @@ class _SelectorDraftSampler:
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
         self.uniforms = torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
+        if _MUSE_PREP_TRIM:
+            self.uniforms.uniform_()  # defined values before any draw (greedy rows never read them)
         self.candidate_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.int64, device=device
         )
@@ -504,7 +566,16 @@ class _SelectorDraftSampler:
             self.confidence_out = torch.empty_like(self.feature_out)
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:
-        self._force_greedy.set(sampling_info.facts.all_greedy)
+        all_greedy = sampling_info.facts.all_greedy
+        self._force_greedy.set(all_greedy)
+        if _MUSE_PREP_TRIM and self.sampling_enabled and not all_greedy:
+            # Before the replay, on its stream: the graph reads the buffer by address.
+            self.uniforms[:bs].uniform_()
+
+    def _uniforms(self, bs: int) -> torch.Tensor:
+        if _MUSE_PREP_TRIM:
+            return self.uniforms[:bs]
+        return self.uniforms[:bs].uniform_()
 
     def _resolve_rows(self, bs, req_pool_indices):
         if self.sampling_enabled:
@@ -528,7 +599,7 @@ class _SelectorDraftSampler:
                 anchor_ids=block_ids[:, 0],
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
-                uniforms=self.uniforms[:bs].uniform_(),
+                uniforms=self._uniforms(bs),
                 out=(
                     self.out[: bs * gamma].view(bs, gamma),
                     self.candidate_out[:bs],
@@ -547,7 +618,7 @@ class _SelectorDraftSampler:
                 block_ids[:, 0],
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
-                uniforms=self.uniforms[:bs].uniform_(),
+                uniforms=self._uniforms(bs),
                 out=(
                     self.out[: bs * gamma],
                     self.candidate_out[:bs],
@@ -560,7 +631,7 @@ class _SelectorDraftSampler:
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,
             scores=scores,
-            uniforms=self.uniforms[:bs].uniform_(),
+            uniforms=self._uniforms(bs),
             temperatures=self.temperatures[:bs],
             greedy_mask=self.greedy_mask[:bs],
         )
@@ -996,6 +1067,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         # gather's implicit nonzero D2H + lengths.max().item()); keep it only
         # for platforms without GPU triton.
         self._use_triton_compact_rebuild = supports_gpu_triton
+        # SGLANG_MUSE_VERIFY_COMMIT_FUSED: relay buffers for the FutureMap to adopt, built in alloc_memory_pool (the
+        # request pool does not exist yet here; the scheduler builds the FutureMap after the pools).
+        self._commit_relay = None
+        self._commit_relay_pending = None
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
         self._num_correct_drafts_buf: Optional[torch.Tensor] = None
@@ -1003,6 +1078,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_tokens_bufs: List[torch.Tensor] = []
         self._accept_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
+        self._packed_tok_len_bufs: List[torch.Tensor] = []
         self._sharded_greedy_logits = (
             is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
         )
@@ -1238,6 +1314,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         token_to_kv_pool_allocator=None,
         sampling_params_pool=None,
     ):
+        pool = req_to_token_pool if req_to_token_pool is not None else self.model_runner.req_to_token_pool
+        if (
+            _MUSE_VERIFY_COMMIT_FUSED
+            and is_hip()
+            and pool is not None
+            and self._commit_relay is None
+            and _overlap_utils._offered_relay is None
+        ):
+            self._commit_relay = _overlap_utils.FutureRelayBuffers(
+                req_pool_size=pool.req_to_token.shape[0],
+                device=self.device,
+            )
+            _overlap_utils.offer_future_relay_buffers(self._commit_relay)
         if not self._hosts_draft:
             return
         # Without draft windowing, the draft worker aliases the target
@@ -2132,15 +2221,40 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
     def _cache_full_embed_weight(self) -> None:
-        if not get_parallel().attn_dp_enabled:
+        if not (get_parallel().attn_dp_enabled or _MUSE_DRAFT_FULL_EMBED):
             return
         embedding = unwrap_lora_layer(
             _resolve_dflash_embedding_module(
                 self.draft_model, self._target_worker.model_runner.model
             )
         )
+        tp_full = _MUSE_DRAFT_FULL_EMBED and not get_parallel().attn_dp_enabled
+        norm = None
+        if tp_full and _is_normalized_embedding(embedding):
+            # Muse: the module returns norm(vocab-parallel lookup); gather the inner table and store it normalized.
+            embedding, norm = unwrap_lora_layer(embedding._embedding), embedding._norm
         # Reconstruct on the table's own group before DP ranks can go idle.
         self._full_embed_gpu = gather_draft_embedding(embedding)
+        if tp_full and self._full_embed_gpu is not None:
+            w = self._full_embed_gpu
+            neg_zero = int(((w == 0) & torch.signbit(w)).sum().item())
+            if norm is not None:
+                if w.untyped_storage().data_ptr() == embedding.weight.untyped_storage().data_ptr():
+                    w = w.clone()
+                w = self._full_embed_gpu = normalized_embedding_rows(w, norm)
+            logger.info(
+                "DFLASH draft full embedding under TP (SGLANG_MUSE_DRAFT_FULL_EMBED): %s x %s %s, %.2f GB, "
+                "normalized %s, -0.0 entries %d (%s)",
+                w.shape[0],
+                w.shape[1],
+                w.dtype,
+                w.numel() * w.element_size() / 2**30,
+                norm is not None,
+                neg_zero,
+                "+0.0 before the norm, as the all-reduce makes them"
+                if norm is not None
+                else "0 = lookups equal the vocab-parallel lookup + all-reduce bit for bit",
+            )
 
     def _resolve_mask_token_id(
         self, *, mask_token: str, mask_token_id: Optional[int] = None
@@ -2906,6 +3020,90 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
     @in_draft_model_scope
+    def _muse_one_gather(self, target_lp, logits: torch.Tensor, logits_output):
+        """SGLANG_MUSE_ONE_GATHER: this rank's argmax rows and draft fc slice of the target hidden in one buffer
+        [fc slice (rows x C bf16) | argmax rows (rows x 2 fp32)], all-gathered once. Returns the rank-strided
+        argmax view [world, rows, 2] fp32 and (the fc slices [world, rows, C], the projection buffer
+        [rows, world * C]) for the commit kernel to fill, or None where project_target_hidden would not take its
+        TP-split row-major path (then nothing ran)."""
+        from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+            flydsl_gemm_applies,
+            rowmajor_gemm,
+            rowmajor_gemm_applies,
+            rowmajor_gemm_partials,
+            rowmajor_gemm_partials_split,
+        )
+        from sglang.kernels.ops.sampling.softcap_row_argmax import (
+            softcap_row_argmax_final,
+        )
+        from sglang.srt.models import dflash as dflash_model
+
+        draft = self.draft_model
+        if self.draft_parallel_layout.tp_group is not None:
+            return None
+        par = get_parallel()
+        group = par.tp_group
+        world = group.world_size
+        hidden, _ = self._split_target_hidden(logits_output.hidden_states)
+        if hidden is None or logits.dim() != 2:
+            return None
+        rows = int(logits.shape[0])
+        hidden = hidden.reshape(-1, hidden.shape[-1])
+        fc = getattr(draft, "fc", None)
+        if not (
+            dflash_model.muse_gfx95_like
+            and getattr(draft, "shards_context_fc", False)
+            and not getattr(draft, "quantizable", True)
+            and getattr(draft, "fc_tp_columns", 0) is None
+            and isinstance(fc, torch.nn.Linear)
+            and world > 1
+            and not par.attn_dp_enabled
+            and fc.out_features % world == 0
+            and hidden.shape == (rows, draft.target_hidden_width)
+            and rows % 8 == 0
+        ):
+            return None
+        n = fc.out_features // world
+        rank = group.rank_in_group
+        shard = fc.weight[rank * n : (rank + 1) * n]
+        if not rowmajor_gemm_applies(hidden, shard):
+            return None
+        chunk = rows * (n + 4)  # bf16 elements: fc slice, then the fp32 argmax pairs
+        local = torch.empty(chunk, dtype=torch.bfloat16, device=logits.device)
+        argmax_local = local[rows * n :].view(torch.float32).view(rows, 2)
+        fc_local = local[: rows * n].view(rows, n)
+        split = None
+        if (
+            _MUSE_ONE_GATHER_MERGE
+            and not flydsl_gemm_applies(hidden, shard, torch.bfloat16)
+            and rowmajor_gemm_partials_split(rows, n, hidden.shape[1]) > 1
+        ):
+            split = target_lp.deferred_local_argmax_split(logits)
+        if split is not None:
+            # argmax partials, fc split-K partials, then one launch for the argmax final and the partial sum
+            (part_val, part_idx), col_offset = split
+            with torch.inference_mode():
+                partials = rowmajor_gemm_partials(hidden, shard)
+            softcap_row_argmax_final(
+                part_val,
+                part_idx,
+                argmax_local,
+                col_offset,
+                sum_partials=partials,
+                sum_out=fc_local,
+            )
+        else:
+            target_lp.deferred_local_argmax(logits, out=argmax_local)
+            with torch.inference_mode():
+                rowmajor_gemm(hidden, shard, out=fc_local)
+        gathered = torch.empty(world * chunk, dtype=torch.bfloat16, device=logits.device)
+        group.all_gather_into_tensor(gathered, local)
+        per_rank = gathered.view(world, chunk)
+        argmax = per_rank[:, rows * n :].view(torch.float32).view(world, rows, 2)
+        fc_gathered = per_rank[:, : rows * n].view(world, rows, n)
+        fc_out = torch.empty((rows, world * n), dtype=torch.bfloat16, device=logits.device)
+        return argmax, (fc_gathered, fc_out)
+
     def _append_target_hidden_decode(
         self,
         *,
@@ -2916,7 +3114,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         commit_lens: torch.Tensor,
         swa_cache_loc: Optional[torch.Tensor] = None,
         corrector_locs: Optional[torch.Tensor] = None,
+        preprojected: Optional[torch.Tensor] = None,
     ) -> None:
+        if preprojected is not None:
+            # SGLANG_MUSE_ONE_GATHER: project_target_hidden(target_hidden), already computed
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=preprojected,
+                cache_loc=cache_loc,
+                positions=positions,
+                cache_loc_2d=cache_loc_2d,
+                commit_lens=commit_lens,
+                swa_cache_loc=swa_cache_loc,
+                projected=True,
+                corrector_locs=corrector_locs,
+            )
+            return
         runner = self._aux_graph_runner
         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
         if runner is None or swa_cache_loc is not None:
@@ -3095,11 +3307,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
-        self._fused_kv_helper.materialize(
-            ctx_hidden=ctx_hidden,
-            positions=ctx_positions,
-            write_layer_kv=_write_layer_kv,
-        )
+        with batch_prefix_valid_fp8(
+            enabled=_MUSE_SET_KV_ONE_LAUNCH
+            and ctx_cache_loc_2d is not None
+            and commit_lens is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self._fused_kv_helper.materialize(
+                ctx_hidden=ctx_hidden,
+                positions=ctx_positions,
+                write_layer_kv=_write_layer_kv,
+            )
 
     def _update_target_mamba_state_after_verify(
         self,
@@ -3211,7 +3429,64 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._new_seq_lens_bufs = [
             torch.empty((new_cap,), dtype=torch.int64, device=device) for _ in range(2)
         ]
+        if _MUSE_ONE_D2H:
+            # [bs * block] int64 tokens, then [bs] int32 lengths (carved per batch size).
+            self._packed_tok_len_bufs = [
+                torch.empty(
+                    (new_cap * block_size + (new_cap + 1) // 2,),
+                    dtype=torch.int64,
+                    device=device,
+                )
+                for _ in range(2)
+            ]
         self._accept_bonus_buffer_cap = new_cap
+
+    def _draft_embeds_dst(self, n: int) -> Optional[torch.Tensor]:
+        """The draft decode graph's input_embeds slot ``[:n]`` when it can take the full-table lookup, else None."""
+        runner = getattr(self.draft_model_runner, "decode_cuda_graph_runner", None)
+        buf = getattr(getattr(runner, "buffers", None), "input_embeds", None)
+        full = self._full_embed_gpu
+        if (
+            buf is None
+            or full is None
+            or buf.dim() != 2
+            or buf.shape[0] < n
+            or buf.shape[1] != full.shape[1]
+            or buf.dtype != full.dtype
+            or buf.device != full.device
+            or not buf.is_contiguous()
+        ):
+            return None
+        return buf[:n]
+
+    def _draft_num_token_scalar(self, n: int, device) -> torch.Tensor:
+        """Device int32 scalar ``n``, made once per value (see _MUSE_DRAFT_PREP_FOLD)."""
+        cache = self.__dict__.setdefault("_draft_num_token_scalars", {})
+        t = cache.get(n)
+        if t is None:
+            t = cache[n] = torch.full((), n, dtype=torch.int32, device=device)
+        return t
+
+    def _packed_d2h_region(
+        self, tokens: torch.Tensor, accept_lens: Optional[torch.Tensor]
+    ) -> Optional[tuple]:
+        """(region, token count, batch size) when ``tokens`` and ``accept_lens`` are the back-to-back views
+        ``_next_accept_bonus_buffers`` carved from one packed buffer (else None: two copies as before)."""
+        if not self._packed_tok_len_bufs or accept_lens is None:
+            return None
+        n, bs = tokens.numel(), accept_lens.numel()
+        base = tokens.data_ptr()
+        if (
+            tokens.dtype != torch.int64
+            or accept_lens.dtype != torch.int32
+            or not tokens.is_contiguous()
+            or not accept_lens.is_contiguous()
+            or accept_lens.data_ptr() != base + 8 * n
+            or not any(b.data_ptr() == base for b in self._packed_tok_len_bufs)
+        ):
+            return None
+        packed = next(b for b in self._packed_tok_len_bufs if b.data_ptr() == base)
+        return packed[: n + (bs + 1) // 2], n, bs
 
     def _next_accept_bonus_buffers(
         self, bs: int
@@ -3226,6 +3501,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         assert self._num_correct_drafts_buf is not None
         slot = self._accept_bonus_buffer_slot
         self._accept_bonus_buffer_slot = (slot + 1) % 2
+        if self._packed_tok_len_bufs:
+            n = bs * int(self.block_size)
+            packed = self._packed_tok_len_bufs[slot]
+            return (
+                self._num_correct_drafts_buf[:bs],
+                packed[n : n + (bs + 1) // 2].view(torch.int32)[:bs],
+                self._bonus_tokens_bufs[slot][:bs],
+                packed[:n].view(bs, int(self.block_size)),
+                self._new_seq_lens_bufs[slot][:bs],
+            )
         return (
             self._num_correct_drafts_buf[:bs],
             self._accept_lens_bufs[slot][:bs],
@@ -3246,6 +3531,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         sparse_support: Optional[SparseSupport] = None,
+        gathered_argmax: Optional[torch.Tensor] = None,
+        future_indices: Optional[torch.Tensor] = None,
+        one_gather_fc: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -3303,9 +3591,60 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus_tokens)
+        elif (
+            gathered_argmax is not None
+            and cutoff_verify_lens is None
+            and self._use_triton_accept_bonus
+            and not self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
+        ):
+            (
+                num_correct_drafts,
+                accept_lens,
+                bonus_tokens,
+                accept_tokens,
+                new_seq_lens,
+            ) = self._next_accept_bonus_buffers(bs)
+            target_flat = torch.empty(
+                (bs * int(self.block_size),), dtype=torch.int64, device=candidates.device
+            )
+            relay = self._commit_relay
+            if relay is None or not relay.adopted or future_indices is None:
+                relay = None
+            dflash_verify_commit(
+                gathered=gathered_argmax,
+                candidates=candidates,
+                prefix_lens=prefix_lens,
+                target_out=target_flat,
+                num_correct_drafts_out=num_correct_drafts,
+                num_accept_tokens_out=accept_lens,
+                bonus_tokens_out=bonus_tokens,
+                out_tokens=accept_tokens,
+                new_seq_lens_out=new_seq_lens,
+                future_indices=future_indices,
+                relay_seq_lens=None if relay is None else relay.new_seq_lens,
+                relay_tokens=None if relay is None else relay.output_tokens,
+                fc_gathered=None if one_gather_fc is None else one_gather_fc[0],
+                fc_out=None if one_gather_fc is None else one_gather_fc[1],
+            )
+            target_predict = target_flat.view(bs, int(self.block_size))
+            if relay is not None:
+                self._commit_relay_pending = (
+                    new_seq_lens,
+                    new_seq_lens._version,
+                    bonus_tokens,
+                    bonus_tokens._version,
+                )
         else:
+            if one_gather_fc is not None:
+                # (not reached: the one-gather path is taken only where the commit kernel runs)
+                fc_gathered, fc_out = one_gather_fc
+                fc_out.copy_(fc_gathered.permute(1, 0, 2).reshape(fc_out.shape))
             if target_predict is None:
-                target_predict = torch.argmax(next_token_logits, dim=-1)
+                target_predict = (
+                    merge_row_argmax_shards(gathered_argmax.contiguous())
+                    if gathered_argmax is not None
+                    else torch.argmax(next_token_logits, dim=-1)
+                )
             target_predict = target_predict.view(bs, int(self.block_size))
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if cutoff_verify_lens is not None:
@@ -3479,6 +3818,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 on_publish(batch_output.new_seq_lens)
             return batch_output
         self._validate_phase1_sampling_support(batch)
+        if _muse_oplog._PATH and not (
+            batch.forward_mode.is_extend()
+            or batch.is_extend_in_batch
+            or batch.forward_mode.is_idle()
+        ):
+            _muse_oplog.on_decode_forward(torch.distributed.get_rank())
         if (
             batch.forward_mode.is_extend()
             or batch.is_extend_in_batch
@@ -3772,7 +4117,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         self._fill_draft_block(batch, block_ids)
 
-        if self._full_embed_gpu is not None:
+        embeds_dst = (
+            self._draft_embeds_dst(block_ids.numel())
+            if _MUSE_DRAFT_FULL_EMBED
+            and self._full_embed_gpu is not None
+            and self._noise_embed_scale == 1.0
+            else None
+        )
+        if embeds_dst is not None:
+            # The lookup lands in the draft graph's input_embeds slot (the replay's copy finds it in place).
+            noise_embedding = torch.index_select(
+                self._full_embed_gpu, 0, block_ids.reshape(-1), out=embeds_dst
+            )
+        elif self._full_embed_gpu is not None:
             # A borrowed embedding may use target-wide collectives, while
             # other DP replicas are idle or looking up different token IDs.
             noise_embedding = torch.nn.functional.embedding(
@@ -3803,7 +4160,29 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
         seq_lens_cpu = self._draft_seq_lens_cpu_buf[:bs]
-        if self.use_compact_draft_cache:
+        if self.use_compact_draft_cache and (
+            _MUSE_COMPACT_REBUILD_FUSED and self._use_triton_compact_rebuild
+        ):
+            # Same rows and lengths as the branch below, in one launch.
+            self._fill_compact_seq_lens_cpu_bound(
+                batch_seq_lens_cpu=batch.seq_lens_cpu,
+                nxt_kv_lens_cpu=draft_input.nxt_kv_lens_cpu,
+                out=seq_lens_cpu,
+            )
+            draft_seq_lens = rebuild_compact_draft_req_to_token_fused_func(
+                draft_req_to_token=self.draft_model_runner.req_to_token_pool.req_to_token,
+                target_req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+                batch_size=bs,
+                block_size=block_size,
+                window=int(self.draft_window_size),
+                page_size=self._draft_compact_page_size,
+                full_to_swa=self._draft_kv_full_to_swa_mapping(),
+            )
+            draft_seq_lens_sum = int(seq_lens_cpu.sum().item())
+        elif self.use_compact_draft_cache:
             # Rebuild the draft-local sliding-window view from committed target state.
             draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
             self._fill_compact_seq_lens_cpu_bound(
@@ -3856,7 +4235,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                (
+                    self._draft_num_token_scalar(bs * block_size, device)
+                    if _MUSE_DRAFT_PREP_FOLD
+                    else torch.full(
+                        (), bs * block_size, dtype=torch.int32, device=device
+                    )
+                )
                 if enable_num_token_non_padded()
                 else None
             ),
@@ -4198,7 +4583,33 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         target_predict = None
         sparse_support = None
-        if argmax_on_shard:
+        gathered_argmax = None
+        one_gather_fc = None
+        if self._commit_relay is not None:
+            # The previous step's publish / stash consumed (or never needed) these.
+            self._commit_relay.published_seq_lens = None
+            self._commit_relay.published_bonus = None
+        if (
+            argmax_on_shard
+            and _MUSE_VERIFY_COMMIT_FUSED
+            and is_hip()
+            and self._selector_sample is None
+            and (info.facts.all_greedy or not is_dflash_sampling_verify_available())
+        ):
+            # _accept_block takes its greedy branch (the merge happens in the commit kernel).
+            one_gather = (
+                self._muse_one_gather(target_lp, logits, logits_output)
+                if _MUSE_ONE_GATHER
+                and layout is None
+                and self._use_triton_accept_bonus
+                and not self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
+                else None
+            )
+            if one_gather is not None:
+                gathered_argmax, one_gather_fc = one_gather
+            else:
+                gathered_argmax = target_lp.deferred_gathered_local_argmax(logits)
+        elif argmax_on_shard:
             target_predict = target_lp.deferred_argmax(logits)
         elif sparse_on_shard:
             # Eligible batches edit no logits, so `logits` is the model's shard.
@@ -4221,8 +4632,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
             sparse_support=sparse_support,
+            gathered_argmax=gathered_argmax,
+            future_indices=batch.req_pool_indices,
+            one_gather_fc=one_gather_fc,
         )
         accept = verify.commit(accept, logits_output=logits_output)
+        commit_pending, self._commit_relay_pending = self._commit_relay_pending, None
         if argmax_on_shard or sparse_on_shard:
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
             # `DFlashSparseVerify.eligible`).
@@ -4262,6 +4677,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         if on_publish is not None:
+            if (
+                commit_pending is not None
+                and accept.new_seq_lens is commit_pending[0]
+                and accept.new_seq_lens._version == commit_pending[1]
+            ):
+                # dflash_verify_commit already scattered these into the adopted buffer.
+                self._commit_relay.published_seq_lens = accept.new_seq_lens
             if confidence is not None:
                 on_publish(accept.new_seq_lens, confidence=confidence)
             else:
@@ -4295,7 +4717,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             if ring_block_locs is not None
             else self._draft_write_ids(iteration_ids)
         )
+        preprojected = None
+        if one_gather_fc is not None:
+            # project_target_hidden's tail on the fc slices the accept's all-gather brought
+            with (
+                torch.inference_mode(),
+                draft_tp_context(self.draft_parallel_layout),
+            ):
+                preprojected = self.draft_model.hidden_norm(one_gather_fc[1])
         self._append_target_hidden_decode(
+            preprojected=preprojected,
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
@@ -4332,11 +4763,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
         )
+        if (
+            commit_pending is not None
+            and next_draft_input.bonus_tokens is commit_pending[2]
+            and commit_pending[2]._version == commit_pending[3]
+        ):
+            # Stashed already by dflash_verify_commit.
+            self._commit_relay.published_bonus = next_draft_input.bonus_tokens
 
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
+            packed_d2h=self._packed_d2h_region(accept.tokens, accept.accept_lens),
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             side_stream_done=self._aux_done if self._aux_pending else None,

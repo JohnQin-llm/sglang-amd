@@ -170,6 +170,9 @@ class GenerationBatchResult:
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
     accept_lens: Optional[torch.Tensor] = None
+    # (int64 region, token count, batch size): next_token_ids and accept_lens (int32) are its two back-to-back
+    # parts, copied to host as one (copy_to_cpu checks the two tensors still are those parts).
+    packed_d2h: Optional[tuple] = None
 
     block_accept_lens: Optional[torch.Tensor] = None
 
@@ -267,10 +270,32 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
+        packed, self.packed_d2h = self.packed_d2h, None
+        if packed is not None:
+            region, n_tok, nb = packed
+            ids, lens = self.next_token_ids, self.accept_lens
+            if (
+                isinstance(ids, torch.Tensor)
+                and isinstance(lens, torch.Tensor)
+                and ids.dtype == torch.int64
+                and lens.dtype == torch.int32
+                and ids.numel() == n_tok
+                and lens.numel() == nb
+                and ids.is_contiguous()
+                and lens.is_contiguous()
+                and ids.data_ptr() == region.data_ptr()
+                and lens.data_ptr() == region.data_ptr() + 8 * n_tok
+            ):
+                host = _async_d2h(region)
+                self.next_token_ids = host[:n_tok].view(ids.shape)
+                self.accept_lens = host[n_tok:].view(torch.int32)[:nb].view(lens.shape)
+            else:
+                packed = None
+        if packed is None:
+            self.next_token_ids = _async_d2h(self.next_token_ids)
 
-        if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+            if self.accept_lens is not None:
+                self.accept_lens = _async_d2h(self.accept_lens)
 
         if self.block_accept_lens is not None:
             self.block_accept_lens = _async_d2h(self.block_accept_lens)

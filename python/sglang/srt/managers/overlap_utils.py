@@ -378,6 +378,9 @@ class FutureMap:
         self.accept_lens_buf: Optional[torch.Tensor] = None
 
         self.publish_ready = None  # lazy device.Event(); only spec_v2 needs it
+        # Set by the scheduler (SGLANG_MUSE_NO_DEAD_EVENTS) when the publish and its gathers share one stream and no
+        # mixed-chunk tail reads it: then only a host CPU mirror or the confidence relay would wait on publish_ready.
+        self.publish_stream_ordered = False
         # Debug consume-once state: armed by a recording publish, consumed by
         # resolve; arm/consume strictly alternate across all batch interleavings.
         self._publish_fresh = False
@@ -778,7 +781,11 @@ class FutureMap:
         if publish_confidence:
             self.confidence_relay.scatter(indices, confidence)
         # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream.
-        if self.spec_algo.is_some():
+        if self.spec_algo.is_some() and not (
+            self.publish_stream_ordered
+            and not self.needs_cpu_seq_lens
+            and not self.needs_confidence_relay
+        ):
             if self.publish_ready is None:
                 self.publish_ready = torch.get_device_module(self.device).Event()
             self.publish_ready.record()

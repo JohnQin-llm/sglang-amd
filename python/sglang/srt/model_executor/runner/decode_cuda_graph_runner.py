@@ -30,6 +30,7 @@ import dataclasses
 import functools
 import inspect
 import logging
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -79,6 +80,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     GraphSlot,
     PaddingPolicy,
     build_decode_registry,
+    same_tensor_view,
 )
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -142,6 +144,24 @@ except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+_NO_DEAD_EVENTS = os.environ.get("SGLANG_MUSE_NO_DEAD_EVENTS", "0") == "1"
+_read_done_dead = None
+
+
+def _read_done_events_dead() -> bool:
+    """SGLANG_MUSE_NO_DEAD_EVENTS: the shared-read-done event's only readers (the scheduler's WAR barrier and the PD
+    prefill loop) are both gated on is_war_barrier_enabled(); with it off (HIP default) a post-replay hipEventRecord
+    only costs a ~3.5 us GPU bubble a replay on gfx1250. Evaluated once (server config, fixed after start)."""
+    global _read_done_dead
+    if _read_done_dead is None:
+        if not _NO_DEAD_EVENTS:
+            _read_done_dead = False
+        else:
+            from sglang.srt.managers.utils import is_war_barrier_enabled
+
+            _read_done_dead = not is_war_barrier_enabled()
+    return _read_done_dead
 
 
 def _sharded_verify_logits_processor(model) -> Optional[LogitsProcessor]:
@@ -1714,6 +1734,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     )
                 )
                 and forward_batch.input_embeds is not None
+                and not same_tensor_view(
+                    self.buffers.input_embeds[: self.raw_num_token],
+                    forward_batch.input_embeds,
+                )
             ):
                 self.buffers.input_embeds[: self.raw_num_token].copy_(
                     forward_batch.input_embeds
@@ -1794,6 +1818,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             )
             and forward_batch.input_embeds is not None
+            and not same_tensor_view(
+                buffers.input_embeds[:raw_num_token], forward_batch.input_embeds
+            )
         ):
             buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
         # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
@@ -2079,7 +2106,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
         )
         shared_read_ends = SharedReadEnds.UNKNOWN
-        if self.backend.supports_shared_read_events:
+        if self.backend.supports_shared_read_events and not _read_done_events_dead():
             shared_read_ends = self._resolve_shared_read_ends(
                 self.attn_backend, forward_batch.forward_mode
             )

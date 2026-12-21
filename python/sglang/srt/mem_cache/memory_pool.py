@@ -43,6 +43,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
+    set_kv_buffer_prefix_valid_tiled_fp8_layers,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
@@ -388,6 +389,134 @@ def _set_kv_buffer_prefix_valid_impl(
     )
 
 
+# Batched FP8 prefix-valid commits: inside ``batch_prefix_valid_fp8()`` the launches of
+# ``_set_kv_buffer_prefix_valid_impl_fp8`` are recorded and, at exit, issued as ONE multi-layer launch
+# when they agree on everything but the per-layer tensors (else one by one, as without the context).
+_PREFIX_VALID_FP8_BATCH: Optional[list] = None
+_PREFIX_VALID_FP8_OFFS: dict = {}
+
+
+@contextmanager
+def batch_prefix_valid_fp8(enabled: bool = True):
+    global _PREFIX_VALID_FP8_BATCH
+    if not enabled or _PREFIX_VALID_FP8_BATCH is not None:
+        yield
+        return
+    calls: list = []
+    _PREFIX_VALID_FP8_BATCH = calls
+    try:
+        yield
+    finally:
+        _PREFIX_VALID_FP8_BATCH = None
+    _flush_prefix_valid_fp8(calls)
+
+
+def _prefix_valid_fp8_launch(c: dict) -> None:
+    set_kv_buffer_prefix_valid_tiled_fp8[c["grid"]](
+        c["k"],
+        c["v"],
+        c["k_cache"],
+        c["v_cache"],
+        c["loc_2d"],
+        c["commit_lens"],
+        c["k_scale"],
+        c["v_scale"],
+        int(c["k"].stride(0)),
+        int(c["v"].stride(0)),
+        int(c["k_cache"].stride(0)),
+        int(c["v_cache"].stride(0)),
+        int(c["loc_2d"].shape[1]),
+        ROW_ELEMS=c["row_dim"],
+        ELEMS_PER_TILE=c["elems_per_tile"],
+        FP8_MAX=torch.finfo(c["k_cache"].dtype).max,
+        K_SCALE_IS_TENSOR=c["k_scale_is_tensor"],
+        V_SCALE_IS_TENSOR=c["v_scale_is_tensor"],
+        PAGE=c["page_size"],
+        HEAD_ELEMS=c["head_dim"],
+        num_warps=c["num_warps"],
+        num_stages=2,
+    )
+
+
+def _flush_prefix_valid_fp8(calls: list) -> None:
+    if not calls:
+        return
+    c0 = calls[0]
+    same = ("loc_2d", "commit_lens")
+    uniform = ("row_dim", "elems_per_tile", "num_warps", "page_size", "head_dim", "grid")
+
+    def _matches(c):
+        return (
+            not c["k_scale_is_tensor"]
+            and not c["v_scale_is_tensor"]
+            and isinstance(c["k_scale"], float)
+            and isinstance(c["v_scale"], float)
+            and c["k_scale"] == c0["k_scale"]
+            and c["v_scale"] == c0["v_scale"]
+            and all(
+                c[n].data_ptr() == c0[n].data_ptr()
+                and c[n].shape == c0[n].shape
+                and c[n].stride() == c0[n].stride()
+                and c[n].dtype == c0[n].dtype
+                for n in same
+            )
+            and all(c[n] == c0[n] for n in uniform)
+            and all(
+                c[n].dtype == c0[n].dtype and c[n].stride(0) == c0[n].stride(0)
+                for n in ("k", "v", "k_cache", "v_cache")
+            )
+        )
+
+    if len(calls) < 2 or not all(_matches(c) for c in calls):
+        for c in calls:
+            _prefix_valid_fp8_launch(c)
+        return
+    n = len(calls)
+    key = tuple(
+        (c["k"].data_ptr(), c["v"].data_ptr(), c["k_cache"].data_ptr(), c["v_cache"].data_ptr())
+        for c in calls
+    )
+    if any(p % 16 for p in sum(key, ())):
+        for c in calls:
+            _prefix_valid_fp8_launch(c)
+        return
+    ptrs = _PREFIX_VALID_FP8_OFFS.get(key)
+    if ptrs is None:
+        # absolute per-layer addresses (an offset from one tensor argument into another breaks the backend's 32-bit
+        # pointer-range assumption); built once per tensor set, outside graph capture
+        rows = [[k[i] for k in key] for i in range(4)]
+        if len(_PREFIX_VALID_FP8_OFFS) > 64:
+            _PREFIX_VALID_FP8_OFFS.clear()
+        ptrs = torch.tensor(rows, dtype=torch.int64, device=c0["k"].device)
+        _PREFIX_VALID_FP8_OFFS[key] = ptrs
+    grid = c0["grid"]
+    set_kv_buffer_prefix_valid_tiled_fp8_layers[(grid[0], grid[1], grid[2] * n)](
+        c0["k"],
+        c0["v"],
+        c0["k_cache"],
+        c0["v_cache"],
+        ptrs,
+        c0["loc_2d"],
+        c0["commit_lens"],
+        c0["k_scale"],
+        c0["v_scale"],
+        int(c0["k"].stride(0)),
+        int(c0["v"].stride(0)),
+        int(c0["k_cache"].stride(0)),
+        int(c0["v_cache"].stride(0)),
+        int(c0["loc_2d"].shape[1]),
+        N_LAYERS=n,
+        TILES=grid[2],
+        ROW_ELEMS=c0["row_dim"],
+        ELEMS_PER_TILE=c0["elems_per_tile"],
+        FP8_MAX=torch.finfo(c0["k_cache"].dtype).max,
+        PAGE=c0["page_size"],
+        HEAD_ELEMS=c0["head_dim"],
+        num_warps=c0["num_warps"],
+        num_stages=2,
+    )
+
+
 def _set_kv_buffer_prefix_valid_impl_fp8(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -432,6 +561,28 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         int(loc_2d.shape[1]),
         triton.cdiv(row_dim, elems_per_tile),
     )
+    if _PREFIX_VALID_FP8_BATCH is not None:
+        _PREFIX_VALID_FP8_BATCH.append(
+            dict(
+                k=k,
+                v=v,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                loc_2d=loc_2d,
+                commit_lens=commit_lens,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                row_dim=row_dim,
+                elems_per_tile=elems_per_tile,
+                num_warps=num_warps,
+                k_scale_is_tensor=k_scale_is_tensor,
+                v_scale_is_tensor=v_scale_is_tensor,
+                page_size=page_size,
+                head_dim=head_dim,
+                grid=grid,
+            )
+        )
+        return
     set_kv_buffer_prefix_valid_tiled_fp8[grid](
         k,
         v,

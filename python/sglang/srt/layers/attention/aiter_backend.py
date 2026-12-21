@@ -157,6 +157,7 @@ try:
 except Exception:  # no flydsl / aiter FlyDSL in this environment
     gqa_verify_flydsl = None
 from sglang.kernels.ops.attention.pad import pad_sequence_with_mask
+from sglang.kernels.ops.attention.verify_meta_fused import verify_meta_fused
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.shuffle_5d_cache import (
     launch_gather_shuffle_5d_to_linear,
@@ -334,6 +335,11 @@ _MUSE_VERIFY_SPLITS_MAX_SEQS = int(os.environ.get("SGLANG_MUSE_VERIFY_SPLITS_MAX
 # "0": full layers at <= MAX_SEQS requests use the exact BF16 QK/PV form of the pair kernel instead of FP8 Q/P
 # (as fast at 128 splits, and closer to the FP32 reference); unset = stock (SGLANG_ROCM_MUSE_VERIFY_FP8).
 _MUSE_VERIFY_FULL_FP8_SMALL = os.environ.get("SGLANG_MUSE_VERIFY_FULL_FP8_SMALL", "")
+# Unified verify replay prep: qo_indptr + page tables + verify KV lengths in one launch instead of five (bitwise).
+_MUSE_VERIFY_META_FOLD = os.environ.get("SGLANG_MUSE_VERIFY_META_FOLD", "0") == "1"
+# Replay-prep trim (SGLANG_MUSE_PREP_TRIM): with the fold on, the unified (non-MLA) verify's qo_indptr is written by
+# verify_meta_fused itself, so the arange + copy before it (two launches a replay) is skipped.
+_MUSE_PREP_TRIM = os.environ.get("SGLANG_MUSE_PREP_TRIM", "0") == "1"
 _muse_verify_v2_logged: set = set()
 
 
@@ -4374,13 +4380,19 @@ class AiterAttnBackend(AttentionBackend):
                 self.num_draft_tokens if self.use_mla else verify_tokens_per_req
             )
             qo_indptr = self.qo_indptr[: bs + 1]
-            qo_indptr[: bs + 1] = torch.arange(
-                0,
-                (1 + bs) * tokens_per_req,
-                step=tokens_per_req,
-                dtype=torch.int32,
-                device=self.device,
-            )
+            if not (
+                _MUSE_PREP_TRIM
+                and _MUSE_VERIFY_META_FOLD
+                and not self.use_mla
+                and self._use_unified_verify
+            ):
+                qo_indptr[: bs + 1] = torch.arange(
+                    0,
+                    (1 + bs) * tokens_per_req,
+                    step=tokens_per_req,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             if self.use_mla:
                 use_asm_cprr_verify = self._asm_cprr_supports_verify_shape(
                     self.num_draft_tokens
@@ -4550,20 +4562,49 @@ class AiterAttnBackend(AttentionBackend):
                             -1, self.max_num_pages
                         )[:bs]
 
-                    _page_table, _qo_indptr, _max_q_len, _swa_page_table = (
-                        self._build_verify_unified_metadata(
-                            bs,
-                            seq_lens,
-                            req_pool_indices,
-                            verify_tokens_per_req,
-                            page_table_dest=page_table,
-                            swa_page_table_dest=swa_page_table,
+                    verify_seqlen_k = verify_seqlen_k_i32 = None
+                    if _MUSE_VERIFY_META_FOLD:
+                        # qo_indptr, page tables and the verify KV lengths in one launch (bitwise; integer only).
+                        if self.muse_reuse_verify_lengths:
+                            verify_seqlen_k = self.cuda_graph_verify_seqlen_k[:bs]
+                            verify_seqlen_k_i32 = self.cuda_graph_verify_seqlen_k_i32[
+                                :bs
+                            ]
+                        verify_meta_fused(
+                            req_to_token=self.req_to_token,
+                            req_pool_indices=req_pool_indices,
+                            seq_lens=seq_lens,
+                            bs=bs,
+                            draft_num=verify_tokens_per_req,
+                            page_size=self.page_size,
+                            max_blocks=self.max_num_pages,
+                            page_table=page_table,
+                            qo_indptr=self.qo_indptr,
+                            swa_page_table=swa_page_table,
+                            swa_slot_mapping=(
+                                self.swa_kv_pool.full_to_swa_index_mapping.long()
+                                if self.use_sliding_window_kv_pool
+                                else None
+                            ),
+                            seqlen_k=verify_seqlen_k,
+                            seqlen_k_i32=verify_seqlen_k_i32,
                         )
-                    )
+                        _page_table, _qo_indptr = page_table, self.qo_indptr[: bs + 1]
+                        _max_q_len, _swa_page_table = verify_tokens_per_req, swa_page_table
+                    else:
+                        _page_table, _qo_indptr, _max_q_len, _swa_page_table = (
+                            self._build_verify_unified_metadata(
+                                bs,
+                                seq_lens,
+                                req_pool_indices,
+                                verify_tokens_per_req,
+                                page_table_dest=page_table,
+                                swa_page_table_dest=swa_page_table,
+                            )
+                        )
 
                     max_kv_len_unified = self.max_num_pages * self.page_size
-                    verify_seqlen_k = verify_seqlen_k_i32 = None
-                    if self.muse_reuse_verify_lengths:
+                    if self.muse_reuse_verify_lengths and not _MUSE_VERIFY_META_FOLD:
                         verify_seqlen_k = self.cuda_graph_verify_seqlen_k[:bs]
                         torch.add(
                             seq_lens[:bs], verify_tokens_per_req, out=verify_seqlen_k

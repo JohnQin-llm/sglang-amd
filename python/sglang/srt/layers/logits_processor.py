@@ -38,6 +38,8 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
+    softcap_row_argmax_partials,
+    softcap_row_argmax_split,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
@@ -1742,40 +1744,62 @@ class LogitsProcessor(nn.Module):
         logits_output.replace_next_token_logits(full)
         return full
 
-    def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
-        """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
-        the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
+    def deferred_gathered_local_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+        """Every rank's ``deferred_local_argmax`` rows, rank-major fp32 [world, num_tokens, 2]."""
         group = get_parallel().tp_group
         num_tokens = logits.shape[0]
         local = self.deferred_local_argmax(logits)
         if self.use_row_gather and num_tokens % 2 == 0 and local.is_contiguous():
-            gathered = (
+            return (
                 row_gather(group)
                 .gather_stacked(local.view(-1, 4))
                 .view(group.world_size, num_tokens, 2)
             )
-        else:
-            gathered = torch.empty(
-                (group.world_size, num_tokens, 2),
-                dtype=local.dtype,
-                device=local.device,
-            )
-            group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        gathered = torch.empty(
+            (group.world_size, num_tokens, 2),
+            dtype=local.dtype,
+            device=local.device,
+        )
+        group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        return gathered
+
+    def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+        """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
+        the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
+        gathered = self.deferred_gathered_local_argmax(logits)
         if is_hip():
             return merge_row_argmax_shards(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 
-    def deferred_local_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+    def deferred_local_argmax(
+        self, logits: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         """This rank's row maxima of a target-verify vocab shard: fp32 [num_tokens, 2]
-        (the (softcapped) max, its global vocab index)."""
+        (the (softcapped) max, its global vocab index), into ``out`` when given."""
         group = get_parallel().tp_group
         shard_width = logits.shape[1]
         col_offset = group.rank_in_group * shard_width
         valid_width = self._shard_valid_width(col_offset, shard_width)
         return softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
+            logits, self.final_logit_softcapping, valid_width, col_offset, out=out
         )
+
+    def deferred_local_argmax_split(self, logits: torch.Tensor):
+        """deferred_local_argmax's first launch where it takes two (softcap_row_argmax_split): ((part_val,
+        part_idx), col_offset) for a caller that runs softcap_row_argmax_final itself; None (nothing launched)
+        otherwise."""
+        if not softcap_row_argmax_split(logits, self.final_logit_softcapping):
+            return None
+        group = get_parallel().tp_group
+        shard_width = logits.shape[1]
+        col_offset = group.rank_in_group * shard_width
+        assert col_offset + shard_width < 2**24
+        valid_width = self._shard_valid_width(col_offset, shard_width)
+        parts = softcap_row_argmax_partials(
+            logits, self.final_logit_softcapping, valid_width
+        )
+        return parts, col_offset
 
     def _gather_softcap_fused(
         self,

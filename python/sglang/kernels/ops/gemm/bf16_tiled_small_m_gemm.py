@@ -17,6 +17,7 @@ the MoE unpooler [8192, 4096] (16.6 vs 19.7 at 64, 20.7 vs 26.3 at 96), the TP4 
 """
 
 import os
+from typing import Optional
 
 import torch
 import triton
@@ -437,15 +438,21 @@ def flydsl_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return gemm_a16w16(x, weight, dtype=out_dtype, **launch)
 
 
-def rowmajor_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x @ W.T`` (BF16 out) reading the stored row-major ``W [n, k]``."""
+def rowmajor_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """``x @ W.T`` (BF16 out) reading the stored row-major ``W [n, k]``; with ``out`` (a contiguous BF16 ``[m, n]``)
+    the split-K sum writes there (same kernels, same bits)."""
+    if out is not None:
+        assert out.shape == (x.shape[0], weight.shape[0]) and out.dtype == torch.bfloat16 and out.is_contiguous()
     if flydsl_gemm_applies(x, weight, torch.bfloat16):
-        return flydsl_gemm(x, weight)
+        y = flydsl_gemm(x, weight)
+        return y if out is None else out.copy_(y)
     p = rowmajor_gemm_partials(x, weight)
     if p.dtype == torch.bfloat16:
-        return p
+        return p if out is None else out.copy_(p)
     m, n = p.shape[1:]
-    y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+    y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16) if out is None else out
     b, w = _sum_block(m * n)
     _sum_partials[(triton.cdiv(m * n, b),)](p, y, m * n, p.shape[0], b, num_warps=w)
     return y
