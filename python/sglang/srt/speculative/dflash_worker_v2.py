@@ -345,6 +345,80 @@ def _selector_lattice(draft_model, block_hidden, anchor_token_ids):
     )
 
 
+# SGLANG_MUSE_DRAFT_SELECT_GFX1250=1: the DFlash2 selection after the draft layers in five launches on gfx1250
+# (kernels/ops/speculative/dflash_select_gfx1250.py): lm_head shard + selector projection in one GEMM, local top-k,
+# a rank-major all-gather (no permute copy), merge + lattice in one kernel, and the stock walk on the caller's buffers.
+# Candidates, lattice scores, tokens and q equal the stock chain bit for bit; the projection is an in-order FP32 sum
+# (hipBLASLt's split-K order differs, same error vs FP64), identical on every rank.
+_MUSE_DRAFT_SELECT_GFX1250 = os.environ.get("SGLANG_MUSE_DRAFT_SELECT_GFX1250", "0") == "1"
+
+
+def _gfx1250_select_static_ok(draft_model) -> bool:
+    """Whether the gfx1250 selection can serve this draft (inputs equal on every rank, so the ranks agree)."""
+    from sglang.kernels.ops.speculative.dflash_candidates import MAX_PACKED_ID
+    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+    from sglang.srt.speculative import dflash_candidate_topk as cand_mod
+
+    lm_head = getattr(draft_model, "lm_head", None)
+    selector = getattr(draft_model, "candidate_selector", None)
+    if lm_head is None or selector is None or not getattr(draft_model, "merge_candidates_fused", False):
+        return False
+    if not (cand_mod.muse_gfx95_like and not cand_mod._is_gfx95):  # the gfx1250 lmhead_fp32 head path
+        return False
+    if not isinstance(lm_head, VocabParallelEmbedding) or lm_head.tp_size < 2 or lm_head.tp_size & (lm_head.tp_size - 1):
+        return False
+    if should_apply_lm_head_quant_method(lm_head, getattr(lm_head, "quant_method", None)):
+        return False
+    w, wp = lm_head.weight, selector.hidden_projection.weight
+    tables = (wp, selector.predecessor_codebook, selector.successor_codebook)
+    k, r = int(selector.top_k), int(wp.shape[0])
+    return (
+        w.dtype == torch.bfloat16
+        and w.stride(1) == 1
+        and w.stride(0) == w.shape[1]
+        and all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in tables)
+        and wp.shape[1] == w.shape[1]
+        and k & (k - 1) == 0
+        and r & (r - 1) == 0
+        and selector.predecessor_codebook.shape[1] == r
+        and int(draft_model.config.vocab_size) < MAX_PACKED_ID
+    )
+
+
+@in_draft_model_scope
+def _gfx1250_select(draft_model, block_hidden, anchor_ids, *, temperatures, greedy_mask, uniforms, out):
+    from sglang.kernels.ops.speculative import dflash_select_gfx1250 as sel
+    from sglang.kernels.ops.speculative.dflash_candidates import topk_packed
+
+    lm_head = draft_model.lm_head
+    selector = draft_model.candidate_selector
+    pred_hidden = _draft_rows(draft_model, block_hidden)
+    bs, gamma, hidden = pred_hidden.shape
+    x = pred_hidden.reshape(bs * gamma, hidden).to(lm_head.weight.dtype).contiguous()
+    w = lm_head.weight[: int(lm_head.shard_indices.num_org_elements)]
+    logits, hp = sel.lmhead_proj(x, w, selector.hidden_projection.weight)
+    start = int(lm_head.shard_indices.org_vocab_start_index)
+    gathered = lm_head.tp_group.all_gather(topk_packed(logits, selector.top_k, start), dim=0)
+    sel.select_walk(
+        gathered,
+        hp,
+        selector.predecessor_codebook,
+        selector.successor_codebook,
+        anchor_ids,
+        temperatures,
+        greedy_mask,
+        uniforms,
+        gamma=gamma,
+        k=selector.top_k,
+        multiplier=draft_model.draft_config.output_multiplier,
+        softcap=draft_model.draft_config.final_logit_softcapping,
+        tokens_out=out[0],
+        candidates_out=out[1],
+        q_out=out[2],
+    )
+
+
 def _walked_confidence(
     estimator,
     *,
@@ -417,6 +491,12 @@ class _SelectorDraftSampler:
         # The verify planner's acceptance feature and confidence, when it
         # schedules a budget.
         self.acceptance_estimator = acceptance_estimator
+        # None = not decided yet (the draft's lm_head is attached before capture, after this runs).
+        self._gfx1250_select_ok = (
+            None
+            if _MUSE_DRAFT_SELECT_GFX1250 and fused_select is None and acceptance_estimator is None
+            else False
+        )
         if acceptance_estimator is not None:
             self.feature_out = torch.empty(
                 (max_bs, gamma), dtype=torch.float32, device=device
@@ -451,6 +531,25 @@ class _SelectorDraftSampler:
                 uniforms=self.uniforms[:bs].uniform_(),
                 out=(
                     self.out[: bs * gamma].view(bs, gamma),
+                    self.candidate_out[:bs],
+                    self.q_out[:bs],
+                ),
+            )
+            return
+        if self._gfx1250_select_ok is None:
+            self._gfx1250_select_ok = _gfx1250_select_static_ok(self.draft_model)
+            logger.info("DFlash2 gfx1250 selection: %s", "on" if self._gfx1250_select_ok else "off (not applicable)")
+        if self._gfx1250_select_ok and bs * (self.block_size - 1) <= 64:
+            gamma = self.block_size - 1
+            _gfx1250_select(
+                self.draft_model,
+                hs,
+                block_ids[:, 0],
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+                uniforms=self.uniforms[:bs].uniform_(),
+                out=(
+                    self.out[: bs * gamma],
                     self.candidate_out[:bs],
                     self.q_out[:bs],
                 ),

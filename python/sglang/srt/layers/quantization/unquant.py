@@ -136,9 +136,9 @@ if _rowmajor_ok:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         flydsl_gemm,
         flydsl_gemm_applies,
+        linear_rowmajor_applies,
         prepare_tiled_weight,
         rowmajor_gemm,
-        rowmajor_gemm_applies,
         tiled_gemm,
         tiled_gemm_applies,
     )
@@ -1131,7 +1131,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None
-            and rowmajor_gemm_applies(x, layer.weight)
+            and linear_rowmajor_applies(x, layer.weight)
         ):
             return rowmajor_gemm(x, layer.weight)
         tiled = getattr(layer, "small_m_tiled_weight", None)
