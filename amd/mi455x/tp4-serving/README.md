@@ -52,7 +52,7 @@ Numerics are stated against stock SGLang.
 | `SGLANG_MUSE_ONE_D2H` | 1 | 1 | one device-to-host copy for accepted tokens and lengths | bitwise |
 | `SGLANG_MUSE_DRAFT_SELECT_GFX1250` | 1 | 1 | DFlash2 draft selection in five launches | bitwise |
 | `SGLANG_MUSE_DRAFT_FULL_EMBED` | 1 | - | draft block embedding from a gathered, normalized full table (about 3.1 GiB per GPU) | bitwise (a -0.0 in the table is logged) |
-| `SGLANG_MUSE_ONE_GATHER`, `_ONE_GATHER_MERGE` | - | 1 | argmax rows and the draft fc slice in one all-gather | bitwise |
+| `SGLANG_MUSE_ONE_GATHER`, `_ONE_GATHER_MERGE` | - | 1 | argmax rows and the draft fc slice in one all-gather | draft only, rounding: bitwise against SGLang's own fc projection, but it bypasses the sgl-amd-mono draft fc override, so draft rounding differs from the mono's |
 | `SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY`, `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`, `SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH` | 1 | 1 | existing SGLang options | bitwise |
 | `SGLANG_ROCM_MUSE_GFX1250_MOE_WARMUP` | 0 | - (row list) | A8W4 MoE prefill variants built at load | startup only |
 | `SGLANG_MUSE_QKV_TDM`, `_QKV_SPLIT_EPI` | - | 1 | QKV + gate projection: TDM split-K partials and split epilogue at up to 16 rows | bitwise |
