@@ -8,8 +8,8 @@ under `python/sglang`: 33 modified, 14 added. Together with the sgl-amd-mono mon
 The monokernels, the launch scripts and the full guide live in the sgl-amd-mono fork, branch `mi455x/tp4-mono`:
 
 - `sgl_amd_mono/muse_spark/README.md`: what the launches cover, widths, numerics, results, limits.
-- `scripts/muse_spark_tp4/`: `launch.sh c1|c8|c32`, the environment files, `sglang_overlay.sh`, and the AgentX
-  client with the InferenceX metric (`agentx.sh`, `agx_req.py`).
+- `scripts/muse_spark_tp4/`: `launch.sh` (one server for every measured point), the environment files,
+  `sglang_overlay.sh`, and the AgentX client with the InferenceX metric (`agentx.sh`, `agx_req.py`).
 
 ## Commits
 
@@ -43,55 +43,54 @@ Run the image and mount the 47 files over its tree: `sglang_overlay.sh <this che
 prints the `docker run` arguments. You can instead check this branch out in the image's `/sgl-workspace/sglang`.
 Then start the server with `launch.sh` from the sgl-amd-mono branch, which sources the knobs below.
 
-## Knobs as served
+## Knobs
 
-The `c1 / c8` column gives the values the current c=1 and c=8 runs set, on this branch's code. The `c32` column gives
-the values of the measured c=32 run, which used the c=32 tree (the 12-21 SGLang code plus the c=32 pieces); c=32 was
-not re-measured on this branch. A dash means the knob was not set. Numerics are stated against stock SGLang.
+The served values are in the sgl-amd-mono branch `mi455x/tp4-mono`: `scripts/muse_spark_tp4/env/sglang.env` (these
+SGLang knobs) and `env/mono.env` (the monokernel knobs), the same at every measured point. They are the source of
+truth; its `sgl_amd_mono/muse_spark/README.md` has the results table. This table says what each knob does and its
+numerics against stock SGLang.
 
-| Knob | c1 / c8 | c32 | What | Numerics |
-| --- | --- | --- | --- | --- |
-| `SGLANG_MUSE_COMPACT_REBUILD_FUSED` | 1 | 1 | compact draft lengths and the req-to-token rebuild in one launch | bitwise |
-| `SGLANG_MUSE_SET_KV_ONE_LAUNCH` | 1 | 1 | draft KV commit: per-layer FP8 prefix-valid writes as one launch | bitwise |
-| `SGLANG_MUSE_SCHED_ON_FORWARD_STREAM` | 1 | 1 | scheduler GPU work on the forward stream | bitwise |
-| `SGLANG_MUSE_VERIFY_COMMIT_FUSED` | 1 | 1 | greedy verify commit (cross-rank argmax merge, accept / bonus, relay writes) in one launch | bitwise |
-| `SGLANG_MUSE_DRAFT_PREP_FOLD` | 1 | 1 | cached draft `num_token_non_padded` | bitwise |
-| `SGLANG_MUSE_KVPROJ_SUM_FOLD` | 1 | 1 | draft KV projection split-K sum inside the norm / RoPE kernel | bitwise |
-| `SGLANG_MUSE_VERIFY_META_FOLD` | 1 | 1 | verify metadata (page tables, KV lengths, qo_indptr) in one launch | bitwise |
-| `SGLANG_MUSE_ONE_D2H` | 1 | 1 | one device-to-host copy for accepted tokens and lengths | bitwise |
-| `SGLANG_MUSE_DRAFT_SELECT_GFX1250` | 1 | 1 | DFlash2 draft selection in five launches | bitwise |
-| `SGLANG_MUSE_DRAFT_FULL_EMBED` | 1 | - | draft block embedding from a gathered, normalized full table (about 3.1 GiB per GPU), also published for the monokernel verify prologue | bitwise (a -0.0 in the table is logged; the prologue checks the table's rows against the lookup) |
-| `SGLANG_MUSE_DRAFT_PREP_ONE` | 1 | - | the decode draft prep (block prep, noise embedding, compact rebuild) in one launch; with `COMPACT_REBUILD_FUSED` and `DRAFT_FULL_EMBED` | bitwise |
-| `SGLANG_MUSE_LMHEAD_ARGMAX` | 1 | - | verify lm_head with the logit scale and the softcapped argmax partials in its epilogue; the accept runs only the final reduction | bitwise |
-| `SGLANG_MUSE_NO_DEAD_EVENTS` | 1 | - | no GPU event records that nothing waits on | bitwise |
-| `SGLANG_MUSE_ONE_GATHER`, `_ONE_GATHER_MERGE` | - | 1 | argmax rows and the draft fc slice in one all-gather | draft only. Off where the draft instance replaces its fc projection, as the sgl-amd-mono draft kernels do at TP4 (every `launch.sh` point), so under the launch scripts it has no effect; elsewhere bitwise against SGLang's own fc projection. The measured c=32 run predates this guard and ran it (draft rounding differs from the mono's) |
-| `SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY`, `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`, `SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH` | 1 | 1 | existing SGLang options | bitwise |
-| `SGLANG_PF_EXTEND_PAGED_FLY` | 1 | - | full-layer FP8 extend over a cached prefix on the FlyDSL varlen kernel (Muse P numerics: P biased by 2^8, rescale threshold 0) after a per-layer gather of each request's keys; extends of 256+ new tokens with 8192+ keys in the longest sequence | prefill only; not bitwise against the Triton extend, the same error against float64 |
-| `SGLANG_PF_EXTEND_SPLIT_KV`, `_SPLIT_KV_F32` | 1, 1 | - | split-KV for short extends over long prefixes (prefix segments as extra non-causal batches), partials merged by LSE in FP32 | prefill only; relative L2 error against float64 0.17 %, as the unsplit kernel (BF16 partials, `_F32=0`: about 0.24 %) |
-| `SGLANG_PF_ULYSSES_FP8` | 1 | - | Ulysses QKV + gate / O prefill projections on FP8 copies (per-row activations, per-channel weights) on aiter's WMMA preshuffle a8w8 GEMM | prefill only; FP8 rounding of these projections, as MI355X's prefill dense FP8 recipe; decode / verify unchanged |
-| `SGLANG_ROCM_MUSE_ULYSSES_PIPELINE` | 0 | - | existing option (default 1): the Ulysses all-to-alls in row chunks overlapped with the projections; off as served | - |
-| `SGLANG_LOG_CHAT_PROMPT_ENCODE` | 1 | - | one WARNING-level log line a chat request with its prompt render and encode time | logging only |
-| `SGLANG_ROCM_MUSE_GFX1250_MOE_WARMUP` | 0 | - (row list) | A8W4 MoE prefill variants built at load | startup only |
-| `AITER_CONFIG_GROUPED_FMOE` | `gfx1250_tp4_ep4_a8w4_merged_fmoe.csv` | the same | grouped-MoE tile table for TP4 / EP4 A8W4 (in the sgl-amd-mono branch's `scripts/muse_spark_tp4/cfg/`); at c1 / c8 the stock MoE runs only in prefill | tile choice |
-| `SGLANG_MUSE_QKV_TDM`, `_QKV_SPLIT_EPI` | - | 1 | QKV + gate projection: TDM split-K partials and split epilogue at up to 16 rows | bitwise |
-| `SGLANG_MUSE_QKV_FUSED` | - (default 1) | 1 | streaming partials at 17-32 rows | bitwise |
-| `SGLANG_MUSE_NORM_RESIDUAL_HOIST` | - | 1 | hoisted-load norm-residual boundary kernel | bitwise |
-| `SGLANG_GFX1250_DECODE_GEMM`, `_SHAPES` | - | 1, `8192x2048,14336x8192,8192x7168` | gfx1250 decode GEMM table for these shapes | float64 error equal to stock |
-| `SGLANG_MUSE_OPROJ_SMALL_M` | - | 1 | o_proj small-M kernel at 1-64 rows | float64 error equal to stock |
-| `SGLANG_MUSE_VERIFY_FULL_SPLITS`, `_SWA_SPLITS` | - | 128, 32 | verify attention split counts at one sequence | reduction order |
-| `SGLANG_MUSE_VERIFY_FULL_FP8_SMALL` | - | 0 | full layers at one sequence in exact BF16 QK / PV instead of FP8 Q / P | error about 12x lower than stock's |
-| `SGLANG_MUSE_ALIGN_SMALL_VEC`, `SGLANG_MUSE_BF16_SMALL_GFX1250`, `SGLANG_ROCM_MUSE_GFX1250_MOE_GLUE` | - | 1 | MoE: vectorized small-M align, BF16 expert small tile (layers 0 / 61), one-launch routing and quant glue | bitwise |
-| `SGLANG_MUSE_DRAFT_ATTN_SPLITS`, `_BLOCK_N`, `_MAX_BS` | - | 32, 64, 2 | draft split-KV attention at up to 2 requests | draft only, at most 1 BF16 ulp |
-| `SGLANG_MUSE_FC_TP4_ROWMAJOR` | - | 1 | draft fc slice on the row-major split-K launch | draft only, rounding |
-| `SGLANG_MUSE_GFX1250_SHARDED_PROJ`, `_SHARDED_PROJ_EXACT` | - | 1, 0 | router pooler / unpooler split over TP4, gathered inside the consumer kernels with bounded polls | fast mode: fixed-order K split, error against float64 about 6x lower than stock's; `EXACT=1` is bitwise |
+| Knob | What | Numerics |
+| --- | --- | --- |
+| `SGLANG_MUSE_COMPACT_REBUILD_FUSED` | compact draft lengths and the req-to-token rebuild in one launch | bitwise |
+| `SGLANG_MUSE_SET_KV_ONE_LAUNCH` | draft KV commit: per-layer FP8 prefix-valid writes as one launch | bitwise |
+| `SGLANG_MUSE_SCHED_ON_FORWARD_STREAM` | scheduler GPU work on the forward stream | bitwise |
+| `SGLANG_MUSE_VERIFY_COMMIT_FUSED` | greedy verify commit (cross-rank argmax merge, accept / bonus, relay writes) in one launch | bitwise |
+| `SGLANG_MUSE_DRAFT_PREP_FOLD` | cached draft `num_token_non_padded` | bitwise |
+| `SGLANG_MUSE_KVPROJ_SUM_FOLD` | draft KV projection split-K sum inside the norm / RoPE kernel | bitwise |
+| `SGLANG_MUSE_VERIFY_META_FOLD` | verify metadata (page tables, KV lengths, qo_indptr) in one launch | bitwise |
+| `SGLANG_MUSE_ONE_D2H` | one device-to-host copy for accepted tokens and lengths | bitwise |
+| `SGLANG_MUSE_DRAFT_SELECT_GFX1250` | DFlash2 draft selection in five launches | bitwise |
+| `SGLANG_MUSE_DRAFT_FULL_EMBED` | draft block embedding from a gathered, normalized full table (about 3.1 GiB per GPU), also published for the monokernel verify prologue | bitwise (a -0.0 in the table is logged; the prologue checks the table's rows against the lookup) |
+| `SGLANG_MUSE_DRAFT_PREP_ONE` | the decode draft prep (block prep, noise embedding, compact rebuild) in one launch; with `COMPACT_REBUILD_FUSED` and `DRAFT_FULL_EMBED` | bitwise |
+| `SGLANG_MUSE_LMHEAD_ARGMAX` | verify lm_head with the logit scale and the softcapped argmax partials in its epilogue; the accept runs only the final reduction | bitwise |
+| `SGLANG_MUSE_NO_DEAD_EVENTS` | no GPU event records that nothing waits on | bitwise |
+| `SGLANG_MUSE_ONE_GATHER`, `_ONE_GATHER_MERGE` | argmax rows and the draft fc slice in one all-gather | draft only. Off where the draft instance replaces its fc projection, as the sgl-amd-mono draft kernels do at TP4 (every `launch.sh` point), so under the launch scripts it has no effect; elsewhere bitwise against SGLang's own fc projection |
+| `SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY`, `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`, `SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH` | existing SGLang options | bitwise |
+| `SGLANG_PF_EXTEND_PAGED_FLY` | full-layer FP8 extend over a cached prefix on the FlyDSL varlen kernel (Muse P numerics: P biased by 2^8, rescale threshold 0) after a per-layer gather of each request's keys; extends of 256+ new tokens with 8192+ keys in the longest sequence | prefill only; not bitwise against the Triton extend, the same error against float64 |
+| `SGLANG_PF_EXTEND_SPLIT_KV`, `_SPLIT_KV_F32` | split-KV for short extends over long prefixes (prefix segments as extra non-causal batches), partials merged by LSE in FP32 | prefill only; relative L2 error against float64 0.17 %, as the unsplit kernel (BF16 partials, `_F32=0`: about 0.24 %) |
+| `SGLANG_PF_ULYSSES_FP8` | Ulysses QKV + gate / O prefill projections on FP8 copies (per-row activations, per-channel weights) on aiter's WMMA preshuffle a8w8 GEMM | prefill only; FP8 rounding of these projections, as MI355X's prefill dense FP8 recipe; decode / verify unchanged |
+| `SGLANG_ROCM_MUSE_ULYSSES_PIPELINE` | existing option (default 1): the Ulysses all-to-alls in row chunks overlapped with the projections | - |
+| `SGLANG_LOG_CHAT_PROMPT_ENCODE` | one WARNING-level log line a chat request with its prompt render and encode time | logging only |
+| `SGLANG_ROCM_MUSE_GFX1250_MOE_WARMUP` | A8W4 MoE prefill variants built at load | startup only |
+| `AITER_CONFIG_GROUPED_FMOE` | grouped-MoE tile table for TP4 / EP4 A8W4 (in the sgl-amd-mono branch's `scripts/muse_spark_tp4/cfg/`); at MRR 1 the stock MoE runs only in prefill | tile choice |
+| `SGLANG_MUSE_QKV_TDM`, `_QKV_SPLIT_EPI` | QKV + gate projection: TDM split-K partials and split epilogue at up to 16 rows | bitwise |
+| `SGLANG_MUSE_QKV_FUSED` | streaming partials at 17-32 rows | bitwise |
+| `SGLANG_MUSE_NORM_RESIDUAL_HOIST` | hoisted-load norm-residual boundary kernel | bitwise |
+| `SGLANG_GFX1250_DECODE_GEMM`, `_SHAPES` | gfx1250 decode GEMM table for these shapes | float64 error equal to stock |
+| `SGLANG_MUSE_OPROJ_SMALL_M` | o_proj small-M kernel at 1-64 rows | float64 error equal to stock |
+| `SGLANG_MUSE_VERIFY_FULL_SPLITS`, `_SWA_SPLITS` | verify attention split counts at one sequence | reduction order |
+| `SGLANG_MUSE_VERIFY_FULL_FP8_SMALL` | full layers at one sequence in exact BF16 QK / PV instead of FP8 Q / P | error about 12x lower than stock's |
+| `SGLANG_MUSE_ALIGN_SMALL_VEC`, `SGLANG_MUSE_BF16_SMALL_GFX1250`, `SGLANG_ROCM_MUSE_GFX1250_MOE_GLUE` | MoE: vectorized small-M align, BF16 expert small tile (layers 0 / 61), one-launch routing and quant glue | bitwise |
+| `SGLANG_MUSE_DRAFT_ATTN_SPLITS`, `_BLOCK_N`, `_MAX_BS` | draft split-KV attention at up to 2 requests | draft only, at most 1 BF16 ulp |
+| `SGLANG_MUSE_FC_TP4_ROWMAJOR` | draft fc slice on the row-major split-K launch | draft only, rounding |
+| `SGLANG_MUSE_GFX1250_SHARDED_PROJ`, `_SHARDED_PROJ_EXACT` | router pooler / unpooler split over TP4, gathered inside the consumer kernels with bounded polls | fast mode: fixed-order K split, error against float64 about 6x lower than stock's; `EXACT=1` is bitwise |
 
-`launch.sh` also sets these existing SGLang / ROCm options at c8 and c32: `SGLANG_OPT_SCHEDULER_SHM_SYNC=1` and
+`launch.sh` also sets these existing SGLang / ROCm options: `SGLANG_OPT_SCHEDULER_SHM_SYNC=1` and
 `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0`.
 
-At c1 / c8 one request is in flight (MRR 1), so every decode and verify step runs the monokernel graph and the
-stock-path decode / verify knobs (the `c32`-only rows) do not apply there. The c=32 pieces in this branch are inert at
-c1 / c8: the sharded projection is off by default, the per-N lm_head configs apply only at 17-64 rows, and
-`c1_c8.env` sets the MoE warm-up to 0.
+`launch.sh` runs one request at a time (MRR 1), so every decode and verify step runs the monokernel graph and the
+stock-path decode / verify knobs take effect only with more running requests (its `MRR=8` setting).
 
 ### Defaults
 
@@ -123,4 +122,3 @@ Code defaults that differ from 0 / unset:
 
 - The branch is a set of files over `afeee9ccff`, not a rebase onto newer SGLang.
 - The kernels target gfx1250 at TP4 / EP4; the knobs were measured only there.
-- c=32 was not re-measured on this branch's code; the measured c=32 run used the c=32 tree.
