@@ -170,6 +170,35 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
             logits = logits + embedding_bias
         return logits
 
+    def _compute_lm_head_argmax(self, hidden_states, lm_head):
+        # The gfx1250 split-K head of _compute_lm_head at SK = 1, with the logit scale and the softcapped
+        # argmax partials in its epilogue (SGLANG_MUSE_LMHEAD_ARGMAX).
+        if not (hasattr(lm_head, "weight") and self.use_fp32_output):
+            return None
+        from sglang.srt.layers.logits_processor import _gfx1250_lmhead_applies
+
+        w = lm_head.weight
+        x = hidden_states.to(w.dtype)
+        if not (x.is_contiguous() and _gfx1250_lmhead_applies(x, w)):
+            return None
+        from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+            argmax_applies,
+            lmhead_fp32_argmax,
+        )
+
+        if not argmax_applies(x, w):
+            return None
+        shard_width = w.shape[0]
+        start = get_parallel().tp_group.rank_in_group * shard_width
+        logits, part_val, part_idx = lmhead_fp32_argmax(
+            x,
+            w,
+            scale=self.logit_scale,
+            softcap=self.final_logit_softcapping,
+            valid_width=self._shard_valid_width(start, shard_width),
+        )
+        return logits, (part_val, part_idx)
+
 
 _FINALIZE_AR_PUSH = envs.SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH.get()
 

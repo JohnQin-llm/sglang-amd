@@ -8,6 +8,7 @@ sums them in a fixed order; it differs from the hipBLASLt FP32 output only in th
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -41,6 +42,58 @@ def _lmhead_partial(
         acc,
         (m[:, None] < M) & (n[None, :] < N),
     )
+
+
+@triton.jit
+def _lmhead_argmax(
+    X,
+    W,
+    Y,
+    PV,
+    PI,
+    M,
+    N,
+    NT,
+    valid_width,
+    scale,
+    softcap,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+):
+    # _lmhead_partial at SK = 1 (same loads, dots and order), then in the epilogue: the logit scale (the
+    # ``logits.mul_(scale)`` that follows the head), the store, and softcap_row_argmax's partial step on the
+    # stored values: per row, the softcapped max of this column tile and its lowest column -> PV / PI [M, NT].
+    pn, pm = tl.program_id(0), tl.program_id(1)
+    m = pm * BM + tl.arange(0, BM)
+    n = pn * BN + tl.arange(0, BN)
+    k = tl.arange(0, BK)
+    ap = X + m[:, None] * K + k[None, :]
+    bp = W + n[None, :] * K + k[:, None]
+    acc = tl.zeros((BM, BN), tl.float32)
+    for _ in range(K // BK):
+        a = tl.load(ap, m[:, None] < M, other=0)
+        b = tl.load(bp, n[None, :] < N, other=0.0, cache_modifier=".cg")
+        acc = tl.dot(a, b, acc)
+        ap += BK
+        bp += BK
+    if HAS_SCALE:
+        acc = acc * scale
+    tl.store(
+        Y + m[:, None] * N + n[None, :],
+        acc,
+        (m[:, None] < M) & (n[None, :] < N),
+    )
+    x = acc / softcap
+    x = libdevice.tanh(x)
+    x = x * softcap
+    x = tl.where((n < valid_width)[None, :], x, -float("inf"))
+    top = tl.max(x, axis=1)
+    idx = tl.min(tl.where(x == top[:, None], n[None, :], 0x7FFFFFFF), axis=1)
+    tl.store(PV + m * NT + pn, top, mask=m < M)
+    tl.store(PI + m * NT + pn, idx, mask=m < M)
 
 
 @triton.jit
@@ -164,3 +217,54 @@ def lmhead_fp32(
     y = torch.empty((m, n), device=x.device, dtype=out_dtype)
     _lmhead_sum[(triton.cdiv(m * n, 1024),)](p, y, m * n, sk, 1024, num_warps=4)
     return y
+
+
+def argmax_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
+    """Rows ``lmhead_fp32`` serves with the split-K Triton head at SK = 1, where ``lmhead_fp32_argmax`` applies."""
+    return applies(x, w) and x.shape[0] <= 64 and CONFIGS[_bm(x.shape[0])][2] == 1
+
+
+def lmhead_fp32_argmax(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    *,
+    scale,
+    softcap: float,
+    valid_width: int,
+):
+    """``lmhead_fp32(x, w)`` with ``logits.mul_(scale)`` (None: unscaled) and softcap_row_argmax's partial step
+    folded into its epilogue. Returns ``(logits, part_val, part_idx)``: the FP32 logits bit for bit those of the
+    head and the scale, and per row and 64-column tile the softcapped max and its lowest column (fp32 / int32
+    ``[m, cdiv(n, 64)]``, columns at and past ``valid_width`` excluded); ``softcap_row_argmax_final_tiles`` reduces
+    them to softcap_row_argmax's ``(max, first argmax + col_offset)``."""
+    assert argmax_applies(x, w) and softcap
+    m, k = x.shape
+    n = w.shape[0]
+    bn, bk, _, warps, stages = CONFIGS[_bm(m)][:5]
+    bm = min(_bm(m), 64)
+    nt = triton.cdiv(n, bn)
+    y = torch.empty((m, n), device=x.device, dtype=torch.float32)
+    part_val = torch.empty((m, nt), device=x.device, dtype=torch.float32)
+    part_idx = torch.empty((m, nt), device=x.device, dtype=torch.int32)
+    has_scale = scale is not None and scale != 1.0  # apply_logit_scale's test
+    _lmhead_argmax[(nt, triton.cdiv(m, bm))](
+        x,
+        w,
+        y,
+        part_val,
+        part_idx,
+        m,
+        n,
+        nt,
+        int(valid_width),
+        float(scale) if has_scale else 1.0,
+        float(softcap),
+        k,
+        bm,
+        bn,
+        bk,
+        has_scale,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return y, part_val, part_idx

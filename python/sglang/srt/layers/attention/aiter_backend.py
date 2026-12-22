@@ -381,9 +381,6 @@ _MUSE_VERIFY_SPLITS_MAX_SEQS = int(os.environ.get("SGLANG_MUSE_VERIFY_SPLITS_MAX
 _MUSE_VERIFY_FULL_FP8_SMALL = os.environ.get("SGLANG_MUSE_VERIFY_FULL_FP8_SMALL", "")
 # Unified verify replay prep: qo_indptr + page tables + verify KV lengths in one launch instead of five (bitwise).
 _MUSE_VERIFY_META_FOLD = os.environ.get("SGLANG_MUSE_VERIFY_META_FOLD", "0") == "1"
-# Replay-prep trim (SGLANG_MUSE_PREP_TRIM): with the fold on, the unified (non-MLA) verify's qo_indptr is written by
-# verify_meta_fused itself, so the arange + copy before it (two launches a replay) is skipped.
-_MUSE_PREP_TRIM = os.environ.get("SGLANG_MUSE_PREP_TRIM", "0") == "1"
 _muse_verify_v2_logged: set = set()
 
 
@@ -4625,12 +4622,8 @@ class AiterAttnBackend(AttentionBackend):
                 self.num_draft_tokens if self.use_mla else verify_tokens_per_req
             )
             qo_indptr = self.qo_indptr[: bs + 1]
-            if not (
-                _MUSE_PREP_TRIM
-                and _MUSE_VERIFY_META_FOLD
-                and not self.use_mla
-                and self._use_unified_verify
-            ):
+            if self.use_mla or not (self._use_unified_verify and _MUSE_VERIFY_META_FOLD):
+                # (the unified verify's one-launch metadata below writes the same qo_indptr itself)
                 qo_indptr[: bs + 1] = torch.arange(
                     0,
                     (1 + bs) * tokens_per_req,

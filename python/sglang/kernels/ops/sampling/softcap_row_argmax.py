@@ -88,6 +88,27 @@ def _softcap_row_argmax_final_kernel(
 
 
 @triton.jit
+def _softcap_row_argmax_final_tiles_kernel(
+    part_val_ptr,
+    part_idx_ptr,
+    out_ptr,
+    col_offset,
+    nt,
+    NT_P2: tl.constexpr,
+):
+    # _softcap_row_argmax_final_kernel over nt (not a power of two) column tiles of the fused lm_head
+    row = tl.program_id(0).to(tl.int64)
+    s = tl.arange(0, NT_P2)
+    mask = s < nt
+    val = tl.load(part_val_ptr + row * nt + s, mask=mask, other=-float("inf"))
+    idx = tl.load(part_idx_ptr + row * nt + s, mask=mask, other=0x7FFFFFFF)
+    top = tl.max(val, axis=0)
+    best = tl.min(tl.where(val == top, idx, 0x7FFFFFFF), axis=0)
+    tl.store(out_ptr + row * 2, top)
+    tl.store(out_ptr + row * 2 + 1, (best + col_offset).to(tl.float32))
+
+
+@triton.jit
 def _softcap_row_argmax_final_sum_kernel(
     part_val_ptr,
     part_idx_ptr,
@@ -257,5 +278,23 @@ def softcap_row_argmax_final(part_val, part_idx, out, col_offset, sum_partials=N
         SK=sk,
         B=b,
         num_warps=w,
+    )
+    return out
+
+
+def softcap_row_argmax_final_tiles(part_val, part_idx, num_rows, col_offset, out=None):
+    """softcap_row_argmax's ``(max, first argmax + col_offset)`` fp32 ``[num_rows, 2]`` (into ``out`` when given) from
+    the per-tile partials of ``lmhead_splitk_fp32.lmhead_fp32_argmax`` (``[m >= num_rows, nt]``). A row's max and
+    its lowest column do not depend on how its columns are split, so this is the two-launch path's result."""
+    m, nt = part_val.shape
+    assert num_rows <= m and part_idx.shape == (m, nt)
+    assert part_val.is_contiguous() and part_idx.is_contiguous() and part_idx.dtype == torch.int32
+    if out is None:
+        out = torch.empty(num_rows, 2, dtype=torch.float32, device=part_val.device)
+    assert out.shape == (num_rows, 2) and out.dtype == torch.float32 and out.is_contiguous()
+    if num_rows == 0:
+        return out
+    _softcap_row_argmax_final_tiles_kernel[(num_rows,)](
+        part_val, part_idx, out, col_offset, nt, NT_P2=triton.next_power_of_2(nt), num_warps=4
     )
     return out

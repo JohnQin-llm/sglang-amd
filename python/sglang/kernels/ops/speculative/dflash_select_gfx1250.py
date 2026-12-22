@@ -129,6 +129,7 @@ def _select_lattice_kernel(
     n_rows,
     multiplier,
     softcap,
+    anchor_stride,
     GAMMA: tl.constexpr,
     K: tl.constexpr,
     TP: tl.constexpr,
@@ -169,7 +170,7 @@ def _select_lattice_kernel(
     cand_e = tl.sum(tl.where(mine, cand, 0), axis=0)
     unary_e = tl.sum(tl.where(mine, unary, 0.0), axis=0)
     pred = tl.sum(tl.where(mine, 0, cand), axis=0)
-    pred = tl.where(e == 0, tl.load(ANCHOR + b).to(tl.int64), pred)
+    pred = tl.where(e == 0, tl.load(ANCHOR + b * anchor_stride).to(tl.int64), pred)
     tl.store(CAND + row * K + kk, cand_e)
     h = tl.load(HP + row * R + rr)
     pa = tl.load(PRED_TAB + pred[:, None] * R + rr[None, :])
@@ -227,6 +228,7 @@ def select_walk(
         n_rows,
         float(multiplier),
         1.0 if softcap is None else float(softcap),
+        anchor_ids.stride(0),
         gamma,
         k,
         tp,
