@@ -110,18 +110,62 @@ except ImportError:
     muse_extend_attention_gfx1250 = None
     muse_extend_gfx1250_applies = None
     quantize_q_fp8 = None
+_MUSE_EXTEND_FLY_IMPORT_ERROR = None
 try:
+    from sglang.kernels.ops.attention import muse_extend_fly_gfx1250 as _sg_fly_mod
     from sglang.kernels.ops.attention.muse_extend_fly_gfx1250 import (
         muse_extend_attention_fly_gfx1250,
     )
-except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops
+except ImportError as _e:  # no FlyDSL with the gfx1250 TDM / WMMA ops
     muse_extend_attention_fly_gfx1250 = None
+    _sg_fly_mod = None
+    # kept for a one-time warning: an aiter API mismatch (e.g. 58b435276's renamed KManager16bV1 before this
+    # module's fallback) looks like a missing FlyDSL and silently moves every gfx1250 extend to Triton
+    _MUSE_EXTEND_FLY_IMPORT_ERROR = _e
+_MUSE_EXTEND_FLY_IMPORT_WARNED = False
 try:
     from sglang.kernels.ops.attention.muse_extend_flydsl import (
         muse_extend_attention_fly,
     )
 except ImportError:
     muse_extend_attention_fly = None
+# The image's muse_extend_fly_gfx1250 did not import against its aiter (now fixed in that module), so
+# every gfx1250 extend ran the single-config Triton kernel; even when it imports it only serves prefix-free extends. SGLANG_PF_EXTEND_PAGED_FLY=1 also runs full-layer FP8 extends over a cached prefix on that
+# module's varlen m32x8 kernel (Muse P numerics: P biased 2^8, rescale threshold 0) after a per-layer contiguous
+# gather of each request's keys (muse_extend_prefix_fly_gfx1250); one MI455X, 16K new tokens: 5.9 / 13.9 ms at
+# 100K / 250K prefixes vs Triton 8.9 / 26.3, same error vs an FP64 reference.
+try:
+    from sglang.kernels.ops.attention.muse_extend_prefix_fly_gfx1250 import (
+        muse_extend_prefix_fly_gfx1250,
+        muse_extend_prefix_fly_split_gfx1250,
+        plan_split as _pf_plan_split,
+        plan_to_device as _pf_plan_to_device,
+        warmup as _pf_prefix_warmup,
+    )
+except ImportError:
+    muse_extend_prefix_fly_gfx1250 = None
+_PF_EXTEND_PAGED_FLY = os.environ.get("SGLANG_PF_EXTEND_PAGED_FLY", "0") == "1"
+# Split-KV for short extends over long prefixes (too few query tiles to fill the GPU): prefix segments run as extra
+# non-causal virtual batches, merged by LSE. One MI455X, one full layer: 256 new tokens over 100K keys 0.25 ms vs
+# 0.68 unsplit (Triton 1.27); 512 over 250K 0.71 vs 1.58 (Triton 3.12); 1024 over 250K 1.36 vs 1.64. Extends below
+# 256 tokens keep BF16 Q (unified_attention) and are untouched. The BF16 partial outputs raise relL2 vs FP64 from
+# ~0.18 % to ~0.24 % on the split extends, so they are kept in FP32 (0.17 %, as accurate as unsplit, +0.2-1.7 %
+# time); SGLANG_PF_EXTEND_SPLIT_KV_F32=0 switches back to BF16 partials.
+_PF_EXTEND_SPLIT_KV = os.environ.get("SGLANG_PF_EXTEND_SPLIT_KV", "0") == "1"
+_PF_EXTEND_SPLIT_KV_F32 = os.environ.get("SGLANG_PF_EXTEND_SPLIT_KV_F32", "1") == "1"
+# The FlyDSL / Triton launches above compile on first use (one fresh server: the first split extend took 662 ms
+# instead of 43, the first long prefill ~0.6 s more); SGLANG_PF_EXTEND_WARMUP=1 (default) compiles them at init.
+_PF_EXTEND_WARMUP = os.environ.get("SGLANG_PF_EXTEND_WARMUP", "1") == "1"
+_PF_EXTEND_PAGED_FLY_MIN_Q = int(os.environ.get("SGLANG_PF_EXTEND_PAGED_FLY_MIN_Q", "256"))
+# Below this many keys in the longest sequence the Triton kernel is faster (2048 new tokens with no prefix 0.060 vs
+# 0.112 ms; from 16K keys the FlyDSL kernel wins, 1.3x at 16K, 1.5-1.9x at 100K-250K prefixes).
+_PF_EXTEND_PAGED_FLY_MIN_KV = int(os.environ.get("SGLANG_PF_EXTEND_PAGED_FLY_MIN_KV", "8192"))
+# debug only: KV cache rows of one extend (see AiterAttnBackend._pf_kv_dump)
+_PF_KV_DUMP = os.environ.get("SGLANG_PF_KV_DUMP", "")
+_PF_KV_DUMP_PREFIX = int(os.environ.get("SGLANG_PF_KV_DUMP_PREFIX", "100000"))
+_PF_KV_DUMP_LAYERS = frozenset(
+    int(x) for x in os.environ.get("SGLANG_PF_KV_DUMP_LAYERS", "1,29,61").split(",")
+)
 try:
     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
 except ImportError:
@@ -1215,6 +1259,45 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly_gfx1250 is not None
             and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY.get()
         )
+        global _MUSE_EXTEND_FLY_IMPORT_WARNED
+        if (
+            self.muse_extend_gfx1250
+            and (envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY.get() or _PF_EXTEND_PAGED_FLY)
+            and _MUSE_EXTEND_FLY_IMPORT_ERROR is not None
+            and not _MUSE_EXTEND_FLY_IMPORT_WARNED
+        ):
+            _MUSE_EXTEND_FLY_IMPORT_WARNED = True
+            logger.warning(
+                "muse_extend_fly_gfx1250 failed to import (%r); every gfx1250 extend runs the Triton kernel",
+                _MUSE_EXTEND_FLY_IMPORT_ERROR,
+            )
+        # The image's prefix-free FlyDSL wrapper (_muse_extend_fly: fused FP8 K/V store + Q quant + the varlen
+        # kernel) imports now but is slower than the Triton extend except on full layers from
+        # ~16K tokens (one GPU, one layer: sliding 16K 0.340 vs 0.256 ms, full 2048 0.121 vs 0.060, 512 0.121 vs 0.042;
+        # full 16K 0.587 vs 0.763), so it stays off unless SGLANG_PF_EXTEND_FLY_STOCK=1; the full-layer cases it
+        # wins go through _pf_extend_prefix_fly below (same kernel) when SGLANG_PF_EXTEND_PAGED_FLY=1.
+        if os.environ.get("SGLANG_PF_EXTEND_FLY_STOCK", "0") != "1":
+            self.muse_extend_fly_gfx1250 = False
+        self.muse_extend_paged_fly = bool(
+            self.muse_extend_gfx1250
+            and _PF_EXTEND_PAGED_FLY
+            and _sg_fly_mod is not None
+            and muse_extend_prefix_fly_gfx1250 is not None
+        )
+        self._pf_paged_cache = None
+        self._pf_kv_dumped = set()
+        if self.muse_extend_gfx1250:
+            logger.info(
+                "Muse gfx1250 extend: image FlyDSL prefix-free path=%s; FlyDSL full layers over a prefix=%s "
+                "(min q %d, min kv %d, split-KV %s)",
+                self.muse_extend_fly_gfx1250,
+                self.muse_extend_paged_fly,
+                _PF_EXTEND_PAGED_FLY_MIN_Q,
+                _PF_EXTEND_PAGED_FLY_MIN_KV,
+                _PF_EXTEND_SPLIT_KV,
+            )
+        if self.muse_extend_paged_fly and _PF_EXTEND_WARMUP:
+            self._pf_warmup()
         # full layers on the FlyDSL extend kernel
         self.muse_extend_fly = (
             bool(self.muse_extend_gluon)
@@ -2065,6 +2148,147 @@ class AiterAttnBackend(AttentionBackend):
         )
         return o.view(-1, hq * d)
 
+    def _pf_kv_dump(self, layer, forward_batch):
+        """Debug (SGLANG_PF_KV_DUMP=<dir>): the FP8 K/V cache rows this extend stored for the listed full layers,
+        once per layer, for a one-request extend whose cached prefix is exactly SGLANG_PF_KV_DUMP_PREFIX tokens;
+        lets two servers' KV for the same prompt be compared (e.g. BF16 vs FP8 prefill projections)."""
+        if layer.layer_id not in _PF_KV_DUMP_LAYERS or layer.layer_id in self._pf_kv_dumped:
+            return
+        pre = forward_batch.extend_prefix_lens_cpu
+        if forward_batch.batch_size != 1 or pre is None or int(pre[0]) != _PF_KV_DUMP_PREFIX:
+            return
+        self._pf_kv_dumped.add(layer.layer_id)
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        loc = forward_batch.out_cache_loc
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        width = layer.tp_k_head_num * layer.qk_head_dim
+        torch.save(
+            {
+                "k": k_cache.view(-1, width)[loc].view(torch.uint8).cpu(),
+                "v": v_cache.view(-1, width)[loc].view(torch.uint8).cpu(),
+                "k_scale": None if self.k_scale is None else self.k_scale.float().cpu(),
+                "v_scale": None if self.v_scale is None else self.v_scale.float().cpu(),
+                "dtype": str(k_cache.dtype),
+                "prefix": _PF_KV_DUMP_PREFIX,
+                "tokens": int(loc.numel()),
+            },
+            os.path.join(_PF_KV_DUMP, f"kv_L{layer.layer_id}_r{rank}.pt"),
+        )
+
+    def _pf_warmup(self):
+        """Compile the prefix-fly launches (unsplit; split partials + combine when split-KV is on) on a small
+        synthetic request now instead of on the first long extend. Never fatal: on failure they compile on first use."""
+        import time
+
+        t0 = time.perf_counter()
+        try:
+            _pf_prefix_warmup(
+                _sg_fly_mod,
+                self.device,
+                self.num_head,
+                self.num_kv_head,
+                self.head_dim,
+                self.page_size,
+                fp8_dtype,
+                self.kv_cache_dtype,
+                ((torch.float32 if _PF_EXTEND_SPLIT_KV_F32 else torch.bfloat16),)
+                if _PF_EXTEND_SPLIT_KV
+                else (),
+            )
+            logger.info("Muse gfx1250 prefix-fly warm-up: %.2f s", time.perf_counter() - t0)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Muse gfx1250 prefix-fly warm-up failed, compiling on first use instead: %r", e)
+
+    def _pf_extend_prefix_fly(
+        self,
+        q8,
+        k_paged,
+        v_paged,
+        o,
+        cu_seqlens_q,
+        forward_batch,
+        page_table,
+        q_descale,
+        k_descale,
+        v_descale,
+        scale,
+    ):
+        """Full-layer causal FP8 extend over the paged FP8 cache on sglang's varlen FlyDSL m32x8 kernel (Muse P
+        numerics) after gathering each request's keys into contiguous rows. cu_seqlens_k and the sequence lengths
+        go to the device once per forward batch from the host sequence lengths (the extend runs in the eager
+        attention region); False = not applicable."""
+        seq_cpu = forward_batch.seq_lens_cpu
+        ext_cpu = forward_batch.extend_seq_lens_cpu
+        bs = cu_seqlens_q.shape[0] - 1
+        if (
+            seq_cpu is None
+            or ext_cpu is None
+            or seq_cpu.numel() != bs
+            or len(ext_cpu) != bs
+            or page_table.dim() != 2
+            or page_table.shape[0] < bs
+        ):
+            return False
+        # cached by value (the lengths only), so built once per batch; the page ids are read from the live table
+        key = (tuple(seq_cpu.tolist()), tuple(int(x) for x in ext_cpu))
+        cache = self._pf_paged_cache
+        if cache is None or cache[0] != key:
+            seqs = list(key[0])
+            cu_k = [0]
+            for x in seqs:
+                cu_k.append(cu_k[-1] + x)
+            # seq lens start 16-byte aligned (Triton specializes pointers on alignment: one gather variant)
+            pad = -(bs + 1) % 4
+            meta = torch.tensor(cu_k + [0] * pad + seqs, dtype=torch.int32).to(q8.device)
+            split = None
+            heads = q8.shape[1]
+            if _PF_EXTEND_SPLIT_KV and max(seqs) >= _PF_EXTEND_PAGED_FLY_MIN_KV and heads & (heads - 1) == 0:
+                plan = _pf_plan_split(seqs, list(key[1]))
+                if plan is not None:
+                    split = (plan, _pf_plan_to_device(plan, q8.device))
+            cache = (key, meta[: bs + 1], meta[bs + 1 + pad :], cu_k[-1], max(key[1]), max(seqs), split)
+            self._pf_paged_cache = cache
+        _, cu_k_dev, seq_dev, total_k, max_q, max_k, split = cache
+        if max_k < _PF_EXTEND_PAGED_FLY_MIN_KV:
+            return False
+        if split is not None:
+            muse_extend_prefix_fly_split_gfx1250(
+                _sg_fly_mod,
+                q8,
+                k_paged,
+                v_paged,
+                o,
+                page_table,
+                seq_dev,
+                split[0],
+                split[1],
+                q_descale,
+                k_descale,
+                v_descale,
+                scale,
+                partial_dtype=torch.float32 if _PF_EXTEND_SPLIT_KV_F32 else torch.bfloat16,
+            )
+            return True
+        muse_extend_prefix_fly_gfx1250(
+            _sg_fly_mod,
+            q8,
+            k_paged,
+            v_paged,
+            o,
+            cu_seqlens_q,
+            page_table,
+            seq_dev,
+            cu_k_dev,
+            total_k,
+            max_q,
+            max_k,
+            q_descale,
+            k_descale,
+            v_descale,
+            scale,
+        )
+        return True
+
     def _forward_extend_unified(
         self,
         q: torch.Tensor,
@@ -2082,6 +2306,8 @@ class AiterAttnBackend(AttentionBackend):
         dim to the next power of two and reads the same paged KV the decode path
         reads, so one kernel serves prefill and decode."""
         bs = forward_batch.batch_size
+        if _PF_KV_DUMP:
+            self._pf_kv_dump(layer, forward_batch)
         if self.muse_reuse_extend_metadata and self.page_size > 1:
             # init_forward_metadata already built both block page tables, and the
             # prefill updater wrote this batch's query offsets before any layer ran.
@@ -2186,6 +2412,25 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gfx1250
             and muse_extend_gfx1250_applies(q_u, k_paged)
         ):
+            if (
+                self.muse_extend_paged_fly
+                and uni_window == (-1, -1)
+                and q_u.shape[0] >= _PF_EXTEND_PAGED_FLY_MIN_Q
+                and self._pf_extend_prefix_fly(
+                    q_u,
+                    k_paged,
+                    v_paged,
+                    o,
+                    cu_seqlens_q,
+                    forward_batch,
+                    pt,
+                    q_descale,
+                    k_descale,
+                    v_descale,
+                    layer.scaling,
+                )
+            ):
+                return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             muse_extend_attention_gfx1250(
                 q_u,
                 k_paged,

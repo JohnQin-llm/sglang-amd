@@ -35,6 +35,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
+    is_gfx1250,
     preshuffle_weight,
     quantize_head_rows_fp8,
     quantize_rows_fp8,
@@ -700,7 +701,12 @@ def prepare_ulysses(attention, fp8: bool) -> None:
 
 def _ulysses_fp8_weight(weight: torch.Tensor):
     fp8_weight = quantize_weight(weight)
-    return preshuffle_weight(fp8_weight) if _ULYSSES_FP8_PRESHUFFLE else fp8_weight
+    # gfx1250 has only the WMMA preshuffle a8w8 GEMM (no CK a8w8): always the preshuffle layout there
+    return (
+        preshuffle_weight(fp8_weight)
+        if _ULYSSES_FP8_PRESHUFFLE or is_gfx1250()
+        else fp8_weight
+    )
 
 
 def ulysses_prepared(attention) -> bool:
