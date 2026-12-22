@@ -2228,6 +2228,11 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # With several tokenizer workers, encode a long chat prompt in the worker that
+    # owns its conversation, so its turns share one segment cache.
+    SGLANG_ENABLE_STICKY_PROMPT_ENCODE = EnvBool(True)
+    # Log each chat request's prompt render + encode time (host side, one line a request).
+    SGLANG_LOG_CHAT_PROMPT_ENCODE = EnvBool(False)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
