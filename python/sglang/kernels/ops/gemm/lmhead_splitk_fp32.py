@@ -5,10 +5,19 @@ far from bandwidth-bound at decode widths. This split-K Triton GEMM masks N (252
 sums them in a fixed order; it differs from the hipBLASLt FP32 output only in the K summation order.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+# SGLANG_MUSE_LMHEAD_NCFG: the TP8 shard's per-N config (_TP8_N_CONFIGS) for lmhead_fp32, lmhead_proj and
+# lmhead_fp32_argmax's head. SGLANG_MUSE_LMHEAD_ARGMAX_SUB: lmhead_fp32_argmax's partials per 16-column group of the
+# WMMA tile instead of per column tile, at the configs in ARGMAX_SUB_CONFIGS; the logits and the reduced (max, argmax)
+# are the same bits. Both off: every launch as before.
+_NCFG = os.environ.get("SGLANG_MUSE_LMHEAD_NCFG", "0") == "1"
+_ARGMAX_SUB = os.environ.get("SGLANG_MUSE_LMHEAD_ARGMAX_SUB", "0") == "1"
 
 
 @triton.jit
@@ -62,10 +71,13 @@ def _lmhead_argmax(
     BN: tl.constexpr,
     BK: tl.constexpr,
     HAS_SCALE: tl.constexpr,
+    SUB: tl.constexpr = 0,
 ):
     # _lmhead_partial at SK = 1 (same loads, dots and order), then in the epilogue: the logit scale (the
     # ``logits.mul_(scale)`` that follows the head), the store, and softcap_row_argmax's partial step on the
     # stored values: per row, the softcapped max of this column tile and its lowest column -> PV / PI [M, NT].
+    # SUB > 0: per row and SUB-column group of the tile instead -> PV / PI [M, NT * (BN // SUB)]. A max across the
+    # whole tile costs ~5 us at 8 rows on gfx1250 (the cross-warp step); 16-column groups stay inside one warp.
     pn, pm = tl.program_id(0), tl.program_id(1)
     m = pm * BM + tl.arange(0, BM)
     n = pn * BN + tl.arange(0, BN)
@@ -90,10 +102,20 @@ def _lmhead_argmax(
     x = libdevice.tanh(x)
     x = x * softcap
     x = tl.where((n < valid_width)[None, :], x, -float("inf"))
-    top = tl.max(x, axis=1)
-    idx = tl.min(tl.where(x == top[:, None], n[None, :], 0x7FFFFFFF), axis=1)
-    tl.store(PV + m * NT + pn, top, mask=m < M)
-    tl.store(PI + m * NT + pn, idx, mask=m < M)
+    if SUB == 0:
+        top = tl.max(x, axis=1)
+        idx = tl.min(tl.where(x == top[:, None], n[None, :], 0x7FFFFFFF), axis=1)
+        tl.store(PV + m * NT + pn, top, mask=m < M)
+        tl.store(PI + m * NT + pn, idx, mask=m < M)
+    else:
+        G: tl.constexpr = BN // SUB
+        x3 = tl.reshape(x, (BM, G, SUB))
+        n3 = tl.reshape(tl.broadcast_to(n[None, :], (BM, BN)), (BM, G, SUB))
+        top3 = tl.max(x3, axis=2)
+        idx3 = tl.min(tl.where(x3 == top3[:, :, None], n3, 0x7FFFFFFF), axis=2)
+        o = m[:, None] * (NT * G) + pn * G + tl.arange(0, G)[None, :]
+        tl.store(PV + o, top3, mask=(m < M)[:, None])
+        tl.store(PI + o, idx3, mask=(m < M)[:, None])
 
 
 @triton.jit
@@ -121,6 +143,19 @@ N_CONFIGS = {
         32: (128, 128, 1, 4, 3, 32),
         64: (128, 128, 1, 4, 3, 64),
     },
+}
+# SGLANG_MUSE_LMHEAD_NCFG: TP8 shard [25256, 8192] at <= 16 rows, BN 64 BK 128 w4 at 6 stages instead of 3. Still SK 1
+# and BK 128, so the K order and every output are bitwise CONFIGS'. FFD L1b (MI455X, graph wall, 12-24): lmhead_fp32
+# 36.64 -> 26.84 us at 8 rows, 37.46 -> 28.92 at 16; lmhead_proj 38.33 -> 29.90 / 39.91 -> 33.77.
+_TP8_N_CONFIGS = {25256: {16: (64, 128, 1, 4, 6)}}
+if _NCFG:
+    N_CONFIGS.update(_TP8_N_CONFIGS)
+# lmhead_fp32_argmax with SGLANG_MUSE_LMHEAD_ARGMAX_SUB: (N) -> {BM-bucket: (BN, BK, warps, stages, SUB)}. Measured on
+# gfx1250 (MI455X), head + final reduce (graph replay). TP4 shard [50512, 8192]: 53.2 vs 54.8 us at 8 rows, 55.0 vs
+# 57.1 at 16. TP8 shard [25256, 8192] (FFD L1b): 30.89 vs 40.65 at 8 rows, 32.78 vs 42.14 at 16; bitwise.
+ARGMAX_SUB_CONFIGS = {
+    50512: {16: (128, 128, 4, 3, 16)},
+    25256: {16: (64, 128, 4, 6, 16)},
 }
 # [25256, 8192] per TP8 rank: a 128-row tile reads the weight once at 128 rows; there the head is BF16-compute-bound.
 MAX_M = 128
@@ -234,18 +269,25 @@ def lmhead_fp32_argmax(
 ):
     """``lmhead_fp32(x, w)`` with ``logits.mul_(scale)`` (None: unscaled) and softcap_row_argmax's partial step
     folded into its epilogue. Returns ``(logits, part_val, part_idx)``: the FP32 logits bit for bit those of the
-    head and the scale, and per row and 64-column tile the softcapped max and its lowest column (fp32 / int32
-    ``[m, cdiv(n, 64)]``, columns at and past ``valid_width`` excluded); ``softcap_row_argmax_final_tiles`` reduces
-    them to softcap_row_argmax's ``(max, first argmax + col_offset)``."""
+    head and the scale, and per row and column group the softcapped max and its lowest column (fp32 / int32
+    ``[m, groups]``, columns at and past ``valid_width`` excluded); ``softcap_row_argmax_final_tiles`` reduces
+    them to softcap_row_argmax's ``(max, first argmax + col_offset)``. Groups: the 64-column tiles, or with
+    SGLANG_MUSE_LMHEAD_ARGMAX_SUB at an ``ARGMAX_SUB_CONFIGS`` shape SUB-column groups of the BN-column tiles."""
     assert argmax_applies(x, w) and softcap
     m, k = x.shape
     n = w.shape[0]
-    bn, bk, _, warps, stages = CONFIGS[_bm(m)][:5]
+    # (the TP4 N_CONFIGS do not apply to this head; with SGLANG_MUSE_LMHEAD_NCFG the TP8 one does)
+    cfg = (_TP8_N_CONFIGS.get(n, {}).get(_bm(m)) if _NCFG else None) or CONFIGS[_bm(m)]
+    bn, bk, _, warps, stages = cfg[:5]
+    sub = 0
+    if _ARGMAX_SUB and _bm(m) in ARGMAX_SUB_CONFIGS.get(n, {}):
+        bn, bk, warps, stages, sub = ARGMAX_SUB_CONFIGS[n][_bm(m)]
     bm = min(_bm(m), 64)
     nt = triton.cdiv(n, bn)
+    groups = nt * (bn // sub) if sub else nt
     y = torch.empty((m, n), device=x.device, dtype=torch.float32)
-    part_val = torch.empty((m, nt), device=x.device, dtype=torch.float32)
-    part_idx = torch.empty((m, nt), device=x.device, dtype=torch.int32)
+    part_val = torch.empty((m, groups), device=x.device, dtype=torch.float32)
+    part_idx = torch.empty((m, groups), device=x.device, dtype=torch.int32)
     has_scale = scale is not None and scale != 1.0  # apply_logit_scale's test
     _lmhead_argmax[(nt, triton.cdiv(m, bm))](
         x,
@@ -264,6 +306,7 @@ def lmhead_fp32_argmax(
         bn,
         bk,
         has_scale,
+        sub,
         num_warps=warps,
         num_stages=stages,
     )
