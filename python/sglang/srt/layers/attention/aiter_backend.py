@@ -46,6 +46,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
 )
+from sglang.srt.utils.muse_glue import checking, expect_equal
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
@@ -201,7 +202,10 @@ try:
 except Exception:  # no flydsl / aiter FlyDSL in this environment
     gqa_verify_flydsl = None
 from sglang.kernels.ops.attention.pad import pad_sequence_with_mask
-from sglang.kernels.ops.attention.verify_meta_fused import verify_meta_fused
+from sglang.kernels.ops.attention.verify_meta_fused import (
+    verify_meta_fill_fused,
+    verify_meta_fused,
+)
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.shuffle_5d_cache import (
     launch_gather_shuffle_5d_to_linear,
@@ -3378,12 +3382,56 @@ class AiterAttnBackend(AttentionBackend):
                 return num_partitions
         raise ValueError(f"Unknown aiter decode graph variant {label!r}")
 
+    def muse_folds_verify_fill(self) -> bool:
+        """(SGLANG_MUSE_GLUE_FOLD & 8) Whether a one-request verify replay's metadata launch can also make the input-slot
+        copies left in `_muse_pending_fill` and the sliding-window write ids."""
+        return bool(
+            _MUSE_VERIFY_META_FOLD
+            and self._use_unified_verify
+            and self.muse_reuse_verify_lengths
+            and self.use_sliding_window_kv_pool
+        )
+
+    def _muse_verify_fill(self, meta: dict) -> None:
+        """The verify metadata, the pending input-slot copies and the sliding-window write ids in one launch."""
+        fill, loc = self._muse_fill
+        self._muse_fill = None
+        swa_loc = self.cuda_graph_swa_out_cache_loc[: loc.shape[0]]
+        if not checking("verify prep"):
+            verify_meta_fill_fused(fill=fill, out_cache_loc=loc, swa_out_cache_loc=swa_loc, **meta)
+            return
+        outs = {f"slot {i}": d for i, (d, _) in enumerate(fill)}
+        outs.update(
+            page_table=meta["page_table"],
+            swa_page_table=meta["swa_page_table"],
+            qo_indptr=self.qo_indptr[:2],
+            seqlen_k=meta["seqlen_k"],
+            seqlen_k_i32=meta["seqlen_k_i32"],
+            swa_loc=swa_loc,
+        )
+        before = {k: v.clone() for k, v in outs.items()}
+        for v in outs.values():
+            v.fill_(-7)
+        verify_meta_fill_fused(fill=fill, out_cache_loc=loc, swa_out_cache_loc=swa_loc, **meta)
+        folded = {k: v.clone() for k, v in outs.items()}
+        for v in outs.values():
+            v.fill_(-7)
+        for d, s in fill:
+            d.copy_(s)
+        verify_meta_fused(bs=1, **meta)
+        swa_loc.copy_(self.swa_space.ids(loc))
+        for k, v in outs.items():
+            expect_equal("verify prep", k, folded[k], v)
+            v.copy_(torch.where(v == -7, before[k], v))
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
         reset_verify_attn_plan_cache()
+        fill = self.__dict__.pop("_muse_pending_fill", None)
+        self._muse_fill = (fill, forward_batch.out_cache_loc) if fill else None
         seq_lens_cpu = (
             forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
         )
@@ -3407,6 +3455,8 @@ class AiterAttnBackend(AttentionBackend):
                 self._capture_decode_num_partitions()
             )
 
+        if self._muse_fill is not None:
+            raise RuntimeError("SGLANG_MUSE_GLUE_FOLD: the verify metadata launch left the graph's input slots unfilled")
         # Refill the SWA write-target buffer from the live out_cache_loc and
         # bind it onto the metadata before replay (_apply rebuilds it each call).
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
@@ -3414,7 +3464,7 @@ class AiterAttnBackend(AttentionBackend):
             self.cuda_graph_swa_out_cache_loc[n:].zero_()
             if in_capture:
                 self.cuda_graph_swa_out_cache_loc[:n].zero_()
-            else:
+            elif not fill:  # (else the metadata launch wrote them)
                 self.cuda_graph_swa_out_cache_loc[:n].copy_(
                     self.swa_space.ids(forward_batch.out_cache_loc)
                 )
@@ -4808,11 +4858,10 @@ class AiterAttnBackend(AttentionBackend):
                             verify_seqlen_k_i32 = self.cuda_graph_verify_seqlen_k_i32[
                                 :bs
                             ]
-                        verify_meta_fused(
+                        meta = dict(
                             req_to_token=self.req_to_token,
                             req_pool_indices=req_pool_indices,
                             seq_lens=seq_lens,
-                            bs=bs,
                             draft_num=verify_tokens_per_req,
                             page_size=self.page_size,
                             max_blocks=self.max_num_pages,
@@ -4827,6 +4876,10 @@ class AiterAttnBackend(AttentionBackend):
                             seqlen_k=verify_seqlen_k,
                             seqlen_k_i32=verify_seqlen_k_i32,
                         )
+                        if self._muse_fill is None:
+                            verify_meta_fused(bs=bs, **meta)
+                        else:
+                            self._muse_verify_fill(meta)
                         _page_table, _qo_indptr = page_table, self.qo_indptr[: bs + 1]
                         _max_q_len, _swa_page_table = verify_tokens_per_req, swa_page_table
                     else:

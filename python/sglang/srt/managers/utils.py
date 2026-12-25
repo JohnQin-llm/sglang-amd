@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.memory.host_words import MAX_WORDS, HostWordRing
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
@@ -29,6 +30,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.state_capturer.base import TopkCaptureOutput
+from sglang.srt.utils.muse_glue import GLUE_HOST, say_once
 from sglang.srt.utils.device import async_d2h as _async_d2h
 from sglang.srt.utils.device import is_cuda, is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_host_words = HostWordRing()
 
 
 # Async copy of the top logprobs to the host: one copy for the [rows, k] tensor
@@ -241,6 +244,29 @@ class GenerationBatchResult:
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
+    def _copies_tokens_only(self, return_logprob: bool, return_hidden_states: bool) -> bool:
+        """Whether ``copy_to_cpu`` has nothing but the packed tokens and accept lengths to copy."""
+        out = self.logits_output
+        return (
+            not return_logprob
+            and self.block_accept_lens is None
+            and self.cap_lens is None
+            and self.routed_experts_output is None
+            and self.indexer_topk_output is None
+            and self.kv_weight_version_record is None
+            and self.expert_distribution_metrics is None
+            and self.forward_auxiliary_output is None
+            and self.auxiliary_host_output is None
+            and (
+                out is None
+                or (
+                    (not return_hidden_states or out.hidden_states is None)
+                    and out.sampling_mask_output is None
+                    and out.auxiliary_device_output is None
+                )
+            )
+        )
+
     @torch.profiler.record_function("copy_result_to_cpu")
     def copy_to_cpu(self, return_logprob: bool, return_hidden_states: bool = True):
         """Copy tensors to CPU in overlap scheduling.
@@ -286,6 +312,18 @@ class GenerationBatchResult:
                 and ids.data_ptr() == region.data_ptr()
                 and lens.data_ptr() == region.data_ptr() + 8 * n_tok
             ):
+                if (
+                    GLUE_HOST
+                    and nb == 1
+                    and region.numel() == n_tok + 1 <= MAX_WORDS
+                    and self._copies_tokens_only(return_logprob, return_hidden_states)
+                ):
+                    # (no copy, no event: ``copy_done`` polls the words)
+                    say_once("host", "a step's tokens reach the host as tagged words")
+                    self.next_token_ids, self.accept_lens, self.copy_done = _host_words.put(
+                        region, ids.shape, lens.shape
+                    )
+                    return
                 host = _async_d2h(region)
                 self.next_token_ids = host[:n_tok].view(ids.shape)
                 self.accept_lens = host[n_tok:].view(torch.int32)[:nb].view(lens.shape)

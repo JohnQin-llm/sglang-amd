@@ -42,6 +42,7 @@ _SPARSE_PACK_HIP = (
     torch.version.hip is not None
     and os.environ.get("SGLANG_OPT_DFLASH_SPARSE_PACK_HIP", "0") == "1"
 )
+_EXACT_WIDTH = bool(int(os.environ.get("SGLANG_MUSE_GLUE_FOLD", "0")) & 64)
 _PACK_HIP_SRC = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "dflash_sparse_pack.hip"
 )
@@ -62,8 +63,9 @@ class _PackHipArgs(ctypes.Structure):
 def shard_topk_width(max_top_k: int) -> int:
     """Per-shard top-k width. The 16 extra slots keep logits tied with the k-th one,
     common with bf16 logits; the merge keeps the lowest ids among ties, a valid
-    exactly-k truncation whose tied ids may differ from torch.topk's."""
-    return triton.next_power_of_2(max_top_k + 16)
+    exactly-k truncation whose tied ids may differ from torch.topk's.
+    SGLANG_MUSE_GLUE_FOLD & 64 (the HIP pack only: it takes the lowest ids among ties itself): no extra slots."""
+    return triton.next_power_of_2(max_top_k + (0 if _EXACT_WIDTH and _SPARSE_PACK_HIP else 16))
 
 
 @triton.jit

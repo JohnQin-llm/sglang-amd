@@ -42,6 +42,9 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.kernels.ops.sampling.softcap_row_argmax import merge_row_argmax_shards
 from sglang.kernels.ops.speculative.dflash_verify_commit import dflash_verify_commit
 from sglang.kernels.ops.speculative.dflash_draft_prep import dflash_draft_prep
+from sglang.kernels.ops.speculative.dflash_draft_prep_full import (
+    dflash_draft_prep_full,
+)
 from sglang.srt.managers import overlap_utils as _overlap_utils
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -180,6 +183,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_tp_context,
     simulated_acc_len_generator,
 )
+from sglang.srt.utils.muse_glue import GLUE_DRAFT, GLUE_RNG, checking, expect_equal
 from sglang.srt.utils import (
     async_h2d,
     is_cuda,
@@ -546,7 +550,16 @@ class _SelectorDraftSampler:
         # captured graph.
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
-        self.uniforms = torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
+        # (SGLANG_MUSE_GLUE_FOLD & 16, one request) a step's uniforms: this block's draft coins, then the accept's of the
+        # verify before it, drawn together ahead of the graph (``draw_with_accept``); the graph only reads them
+        self._draws_ahead = GLUE_RNG and max_bs == 1
+        self._drawn = False
+        self._pool = torch.zeros((max_bs, gamma + self.block_size), dtype=torch.float32, device=device)
+        self.uniforms = (
+            self._pool[:, :gamma]
+            if self._draws_ahead
+            else torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
+        )
         self.candidate_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.int64, device=device
         )
@@ -570,6 +583,24 @@ class _SelectorDraftSampler:
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:
         self._force_greedy.set(sampling_info.facts.all_greedy)
+        if self._draws_ahead:
+            if not self._drawn:
+                self.uniforms.uniform_()  # (no accept drew them: the first step, or a greedy one before)
+            self._drawn = False
+
+    def draw_with_accept(self, bs: int, block: int) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """The accept's coins ([bs, block - 1] and [bs]) of this step and, in the same launch, the next draft block's;
+        None where the draft graph draws its own. Every coin is used once: the next draw comes after both readers."""
+        if not self._draws_ahead or bs != 1 or block != self.block_size:
+            return None
+        self._pool.uniform_()
+        self._drawn = True
+        coins = self._pool[:, self.block_size - 1 :]
+        return coins[:, : block - 1], coins[:, block - 1]
+
+    def _block_uniforms(self, bs: int) -> torch.Tensor:
+        u = self.uniforms[:bs]
+        return u if self._draws_ahead else u.uniform_()
 
     def _resolve_rows(self, bs, req_pool_indices):
         if self.sampling_enabled:
@@ -593,7 +624,7 @@ class _SelectorDraftSampler:
                 anchor_ids=block_ids[:, 0],
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
-                uniforms=self.uniforms[:bs].uniform_(),
+                uniforms=self._block_uniforms(bs),
                 out=(
                     self.out[: bs * gamma].view(bs, gamma),
                     self.candidate_out[:bs],
@@ -612,7 +643,7 @@ class _SelectorDraftSampler:
                 block_ids[:, 0],
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
-                uniforms=self.uniforms[:bs].uniform_(),
+                uniforms=self._block_uniforms(bs),
                 out=(
                     self.out[: bs * gamma],
                     self.candidate_out[:bs],
@@ -625,7 +656,7 @@ class _SelectorDraftSampler:
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,
             scores=scores,
-            uniforms=self.uniforms[:bs].uniform_(),
+            uniforms=self._block_uniforms(bs),
             temperatures=self.temperatures[:bs],
             greedy_mask=self.greedy_mask[:bs],
         )
@@ -3536,6 +3567,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return None
         embeds_dst = self._draft_embeds_dst(block_ids.numel())
         bonus = draft_input.bonus_tokens.view(-1)
+        self._draft_prep_staged = None
         if (
             embeds_dst is None
             or not bonus.is_contiguous()
@@ -3543,6 +3575,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             or not batch.req_pool_indices.is_contiguous()
         ):
             return None
+        if GLUE_DRAFT and bs == 1:
+            lens = self._draft_prep_full(
+                block_ids, prefix_lens, positions_2d, verify_out_cache_loc_2d, batch, bonus, embeds_dst
+            )
+            if lens is not None:
+                return embeds_dst, lens
         try:
             lens = dflash_draft_prep(
                 bonus_tokens=bonus,
@@ -3567,12 +3605,99 @@ class DFlashWorkerV2(BaseSpecWorker):
             return None
         return embeds_dst, lens
 
+    def _draft_prep_full(
+        self, block_ids, prefix_lens, positions_2d, verify_out_cache_loc_2d, batch, bonus, embeds_dst
+    ) -> Optional[torch.Tensor]:
+        """(SGLANG_MUSE_GLUE_FOLD & 4) One request's ``dflash_draft_prep`` launch that also writes the draft graph's input
+        slots, the draft pool's write ids and the draft attention's metadata. Returns the compact draft lengths and
+        leaves ``_draft_prep_staged`` for the draft batch, or None (nothing launched) where the replay prepares those
+        another way."""
+        if self.__dict__.get("_draft_prep_full_off", False):
+            return None
+        targets = self.draft_model_runner.decode_cuda_graph_runner.muse_draft_targets()
+        full_to_swa = self._draft_kv_full_to_swa_mapping()
+        space = self.draft_model_runner.runner_ids.space(IdSpaceKind.FULL)
+        try:
+            if (
+                targets is None
+                or full_to_swa is None
+                or space is None
+                or space.write is None
+                or self.draft_kv_ring is not None
+                or full_to_swa.dtype != torch.int64
+            ):
+                raise ValueError("the draft replay prepares its inputs another way")
+            slots, meta = targets
+            if self.__dict__.get("_draft_swa_loc_buf") is None:
+                self._draft_swa_loc_buf = torch.empty(block_ids.numel(), dtype=torch.int64, device=block_ids.device)
+                self._draft_lens_buf = torch.empty(1, dtype=torch.int32, device=block_ids.device)
+            swa_loc = self._draft_swa_loc_buf
+            outs = None
+            if checking("draft prep"):
+                rows = int(self.draft_window_size) + max(self._draft_compact_page_size, 1) + block_ids.numel()
+                outs = {f"slot {k}": v for k, v in slots.items()}
+                outs.update(
+                    qo_indptr=meta["qo_indptr"][:2],
+                    kv_indptr=meta["kv_indptr"][:2],
+                    kv_indices=meta["kv_indices"][:rows],
+                    mask_indptr=meta["mask_indptr"][:2],
+                )
+                if meta["window"]:
+                    outs.update(
+                        w_indptr=meta["window_kv_indptr"][:2],
+                        w_indices=meta["window_kv_indices"][:rows],
+                        w_offsets=meta["window_kv_offsets"][:1],
+                    )
+                for v in outs.values():
+                    v.fill_(-7)
+            common = dict(
+                bonus_tokens=bonus,
+                prefix_lens=prefix_lens.view(-1),
+                req_pool_indices=batch.req_pool_indices.view(-1),
+                req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                block_ids_out=block_ids,
+                positions_out=positions_2d,
+                cache_loc_out=verify_out_cache_loc_2d,
+                mask_token_id=int(self._mask_token_id),
+                table=self._full_embed_gpu,
+                embeds_out=embeds_dst,
+                draft_req_to_token=self.draft_model_runner.req_to_token_pool.req_to_token,
+                window=int(self.draft_window_size),
+                page_size=self._draft_compact_page_size,
+                full_to_swa=full_to_swa,
+            )
+            lens = dflash_draft_prep_full(
+                **common, draft_lens_out=self._draft_lens_buf, swa_loc_out=swa_loc, slots=slots, meta=meta
+            )
+            if outs is not None:
+                got = {
+                    "block_ids": block_ids, "positions": positions_2d, "cache_loc": verify_out_cache_loc_2d,
+                    "embeds": embeds_dst, "lens": lens, "compact row": common["draft_req_to_token"][batch.req_pool_indices],
+                }
+                got = {k: v.clone() for k, v in got.items()}
+                served_lens = dflash_draft_prep(**common)
+                served = {
+                    "block_ids": block_ids, "positions": positions_2d, "cache_loc": verify_out_cache_loc_2d,
+                    "embeds": embeds_dst, "lens": served_lens, "compact row": common["draft_req_to_token"][batch.req_pool_indices],
+                }
+                for k, v in served.items():
+                    expect_equal("draft prep", k, got[k], v)
+                expect_equal("draft prep", "swa_loc", swa_loc, space.write(verify_out_cache_loc_2d.reshape(-1)))
+        except ValueError as e:
+            # (its layout checks, before any launch: the same on every rank)
+            self._draft_prep_full_off = True
+            logger.warning("SGLANG_MUSE_GLUE_FOLD: the draft replay's prep stays served: %s", e)
+            return None
+        self._draft_prep_staged = (space.key, swa_loc, outs)
+        return lens
+
     def _draft_num_token_scalar(self, n: int, device) -> torch.Tensor:
         """Device int32 scalar ``n``, made once per value (see _MUSE_DRAFT_PREP_FOLD)."""
         cache = self.__dict__.setdefault("_draft_num_token_scalars", {})
         t = cache.get(n)
         if t is None:
             t = cache[n] = torch.full((), n, dtype=torch.int32, device=device)
+            t.muse_value = n
         return t
 
     def _packed_d2h_region(
@@ -3693,8 +3818,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 gathered, world=tp_group.world_size, softcap=target_lp.final_logit_softcapping, max_top_k=max_top_k
             )
         bs, block = candidates.shape
-        uniform_samples = torch.rand((bs, block - 1), dtype=torch.float32, device=candidates.device)
-        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=candidates.device)
+        coins = self._draft_sampler.draw_with_accept(bs, block) if hasattr(self._draft_sampler, "draw_with_accept") else None
+        if coins is not None:
+            uniform_samples, uniform_samples_final = coins
+        else:
+            uniform_samples = torch.rand((bs, block - 1), dtype=torch.float32, device=candidates.device)
+            uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=candidates.device)
         self._sparse_verify.verify_ct += 1
         _, accept_lens, _, accept_tokens, new_seq_lens = self._next_accept_bonus_buffers(bs)
         relay = self._commit_relay
@@ -4393,6 +4522,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             write_virtual=verify_out_cache_loc,
             read_extent=block_size,
         )
+        staged = self._draft_prep_staged if prep_one is not None else None
+        if staged is not None:
+            # (the fused launch translated the window for the draft pool)
+            iteration_ids._write_ids[staged[0]] = staged[1]
 
         seq_lens_cpu = self._draft_seq_lens_cpu_buf[:bs]
         if self.use_compact_draft_cache and (
@@ -4521,6 +4654,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
 
         self._join_aux()
+        if staged is not None:
+            self._draft_prep_staged = None
+            self.draft_model_runner.decode_cuda_graph_runner.muse_stage(forward_batch, block_size, staged[2])
         with (
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),

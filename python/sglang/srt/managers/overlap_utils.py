@@ -8,6 +8,7 @@ import torch
 
 from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
 from sglang.srt.environ import envs
+from sglang.srt.utils.muse_glue import checking, expect_equal, held, take_held
 from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
@@ -377,6 +378,8 @@ class FutureMap:
         self.accept_tokens_buf: Optional[torch.Tensor] = None
         self.accept_lens_buf: Optional[torch.Tensor] = None
 
+        # (SGLANG_MUSE_GLUE_FOLD & 1) the last published lengths / bonus tokens, for a next batch with the same rows
+        self._held_seq_lens = self._held_bonus = None
         self.publish_ready = None  # lazy device.Event(); only spec_v2 needs it
         # Set by the scheduler (SGLANG_MUSE_NO_DEAD_EVENTS) when the publish and its gathers share one stream and no
         # mixed-chunk tail reads it: then only a host CPU mirror or the confidence relay would wait on publish_ready.
@@ -633,7 +636,13 @@ class FutureMap:
             if self.draft_probs_buf is not None:
                 draft_input.draft_probs = self.draft_probs_buf[indices]
         else:
-            draft_input.bonus_tokens = self.output_tokens_buf[indices]
+            in_place = take_held(self._held_bonus, indices)
+            if in_place is not None:
+                if checking("relay bonus"):
+                    expect_equal("relay", "bonus_tokens", in_place, self.output_tokens_buf[indices])
+                draft_input.bonus_tokens = in_place
+            else:
+                draft_input.bonus_tokens = self.output_tokens_buf[indices]
         if self.need_hidden_states and not self.need_topk:
             draft_input.hidden_states = self.hidden_states_buf[indices]
         if draft_input.future_dsa_topk_indices_available:
@@ -652,6 +661,7 @@ class FutureMap:
         """Write only output_tokens_buf rows; for relays carrying no draft
         extras (stash() would lazy-init the spec bufs from the payload)."""
         self.flush_deferred_relay()
+        self._held_bonus = None
         self.output_tokens_buf[indices] = bonus_tokens.to(self.output_tokens_buf.dtype)
 
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
@@ -725,7 +735,13 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
-        batch.seq_lens = self.new_seq_lens_buf[fi]
+        in_place = take_held(self._held_seq_lens, fi)
+        if in_place is not None:
+            if checking("relay lengths"):
+                expect_equal("relay", "seq_lens", in_place, self.new_seq_lens_buf[fi])
+            batch.seq_lens = in_place
+        else:
+            batch.seq_lens = self.new_seq_lens_buf[fi]
 
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
@@ -777,6 +793,11 @@ class FutureMap:
             self.new_seq_lens_buf[indices] = new_seq_lens.to(
                 self.new_seq_lens_buf.dtype
             )
+        self._held_seq_lens = (
+            held(indices, new_seq_lens)
+            if self.spec_algo.is_dflash() and not _DEBUG_ASSERT
+            else None
+        )
         publish_confidence = self.needs_confidence_relay and confidence is not None
         if publish_confidence:
             self.confidence_relay.scatter(indices, confidence)
@@ -819,6 +840,11 @@ class FutureMap:
             self.output_tokens_buf[indices] = payload.bonus_tokens.to(
                 self.output_tokens_buf.dtype
             )
+        self._held_bonus = (
+            held(indices, payload.bonus_tokens)
+            if self.spec_algo.is_dflash() and not _DEBUG_ASSERT
+            else None
+        )
 
         # Staging transitions refresh only the bonus token. Preserve top-k and
         # hidden state already published by the preceding target forward.
