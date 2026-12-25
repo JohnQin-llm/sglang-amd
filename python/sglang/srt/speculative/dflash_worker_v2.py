@@ -383,6 +383,16 @@ def _selector_lattice(draft_model, block_hidden, anchor_token_ids):
 # Candidates, lattice scores, tokens and q equal the stock chain bit for bit; the projection is an in-order FP32 sum
 # (hipBLASLt's split-K order differs, same error vs FP64), identical on every rank.
 _MUSE_DRAFT_SELECT_GFX1250 = os.environ.get("SGLANG_MUSE_DRAFT_SELECT_GFX1250", "0") == "1"
+# (ED2 head, lane DRAFT port; default off) the gfx1250 selection's head after lmhead_proj in fewer, shorter launches
+# (with SGLANG_MUSE_DRAFT_SELECT_GFX1250): the local top-k on int32 keys (dflash_select_gfx1250.topk_packed_keys), the
+# rows' temperature / greedy resolve folded into the lattice launch, and the walk with the lattices loaded up front
+# (select_walk2). Same tokens / candidates / q bits.
+_MUSE_DRAFT_HEAD_FUSE = os.environ.get("SGLANG_MUSE_DRAFT_HEAD_FUSE", "0") == "1"
+# (with SGLANG_MUSE_DRAFT_HEAD_FUSE) the local top-k's chunk stage folded into the lm_head GEMM's epilogue
+# (dflash_select_gfx1250.lmhead_proj_topk): one launch after the GEMM instead of two, same packed rows.
+_MUSE_DRAFT_TOPK_TILES = _MUSE_DRAFT_HEAD_FUSE and os.environ.get("SGLANG_MUSE_DRAFT_TOPK_TILES", "0") == "1"
+# draft rows (bs x gamma) the gfx1250 selection serves
+_GFX1250_SELECT_ROWS = 64
 # Decode draft prep: the compact draft lengths + suffix starts (10 small torch launches) folded into one chunked
 # compact req->token rebuild launch (integer arithmetic, bitwise; kernels/ops/speculative/cache_locs.py).
 _MUSE_COMPACT_REBUILD_FUSED = os.environ.get("SGLANG_MUSE_COMPACT_REBUILD_FUSED", "0") == "1"
@@ -456,7 +466,9 @@ def _gfx1250_select_static_ok(draft_model) -> bool:
 
 
 @in_draft_model_scope
-def _gfx1250_select(draft_model, block_hidden, anchor_ids, *, temperatures, greedy_mask, uniforms, out):
+def _gfx1250_select(draft_model, block_hidden, anchor_ids, *, temperatures, greedy_mask, uniforms, out, resolve=None):
+    """``resolve`` (SGLANG_MUSE_DRAFT_HEAD_FUSE only): the sampling table's (values, slots, force_greedy, temperature
+    row, top-k row); the lattice launch resolves ``temperatures`` / ``greedy_mask`` from it."""
     from sglang.kernels.ops.speculative import dflash_select_gfx1250 as sel
     from sglang.kernels.ops.speculative.dflash_candidates import topk_packed
 
@@ -466,10 +478,16 @@ def _gfx1250_select(draft_model, block_hidden, anchor_ids, *, temperatures, gree
     bs, gamma, hidden = pred_hidden.shape
     x = pred_hidden.reshape(bs * gamma, hidden).to(lm_head.weight.dtype).contiguous()
     w = lm_head.weight[: int(lm_head.shard_indices.num_org_elements)]
-    logits, hp = sel.lmhead_proj(x, w, selector.hidden_projection.weight)
     start = int(lm_head.shard_indices.org_vocab_start_index)
-    gathered = lm_head.tp_group.all_gather(topk_packed(logits, selector.top_k, start), dim=0)
-    sel.select_walk(
+    if _MUSE_DRAFT_TOPK_TILES:
+        _, hp, packed = sel.lmhead_proj_topk(x, w, selector.hidden_projection.weight, selector.top_k, start)
+    else:
+        logits, hp = sel.lmhead_proj(x, w, selector.hidden_projection.weight)
+        topk = sel.topk_packed_keys if _MUSE_DRAFT_HEAD_FUSE else topk_packed
+        packed = topk(logits, selector.top_k, start)
+    gathered = lm_head.tp_group.all_gather(packed, dim=0)
+    walk = functools.partial(sel.select_walk2, resolve=resolve) if _MUSE_DRAFT_HEAD_FUSE else sel.select_walk
+    walk(
         gathered,
         hp,
         selector.predecessor_codebook,
@@ -602,6 +620,12 @@ class _SelectorDraftSampler:
         u = self.uniforms[:bs]
         return u if self._draws_ahead else u.uniform_()
 
+    def _gfx1250_select_on(self, bs):
+        if self._gfx1250_select_ok is None:
+            self._gfx1250_select_ok = _gfx1250_select_static_ok(self.draft_model)
+            logger.info("DFlash2 gfx1250 selection: %s", "on" if self._gfx1250_select_ok else "off (not applicable)")
+        return self._gfx1250_select_ok and bs * (self.block_size - 1) <= _GFX1250_SELECT_ROWS
+
     def _resolve_rows(self, bs, req_pool_indices):
         if self.sampling_enabled:
             resolve_greedy_rows_by_slot(
@@ -614,7 +638,12 @@ class _SelectorDraftSampler:
 
     def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.block_size
-        self._resolve_rows(bs, req_pool_indices)
+        # (SGLANG_MUSE_DRAFT_HEAD_FUSE: the gfx1250 lattice launch resolves the rows instead)
+        fold = (
+            _MUSE_DRAFT_HEAD_FUSE and self.sampling_enabled and self.fused_select is None and self._gfx1250_select_on(bs)
+        )
+        if not fold:
+            self._resolve_rows(bs, req_pool_indices)
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)
         if self.fused_select is not None:
@@ -632,11 +661,9 @@ class _SelectorDraftSampler:
                 ),
             )
             return
-        if self._gfx1250_select_ok is None:
-            self._gfx1250_select_ok = _gfx1250_select_static_ok(self.draft_model)
-            logger.info("DFlash2 gfx1250 selection: %s", "on" if self._gfx1250_select_ok else "off (not applicable)")
-        if self._gfx1250_select_ok and bs * (self.block_size - 1) <= 64:
+        if self._gfx1250_select_on(bs):
             gamma = self.block_size - 1
+            table = self.sampling_params_table
             _gfx1250_select(
                 self.draft_model,
                 hs,
@@ -648,6 +675,11 @@ class _SelectorDraftSampler:
                     self.out[: bs * gamma],
                     self.candidate_out[:bs],
                     self.q_out[:bs],
+                ),
+                resolve=(
+                    (table.values, req_pool_indices[:bs], self._force_greedy.flag, table.TEMPERATURE, table.TOP_K)
+                    if fold
+                    else None
                 ),
             )
             return
