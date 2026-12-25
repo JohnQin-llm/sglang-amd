@@ -4353,6 +4353,125 @@ class PageMajorMHATokenToKVPool(MHATokenToKVPool):
         )
 
 
+def _head_major_zeros(
+    *, rows: int, head_num: int, head_dim: int, dtype: torch.dtype, device: str
+) -> torch.Tensor:
+    # [rows, heads, dim] over [heads][rows][dim] storage: strides (dim, rows * dim, 1).
+    return torch.zeros((head_num, rows, head_dim), dtype=dtype, device=device).permute(
+        1, 0, 2
+    )
+
+
+class HeadMajorMHATokenToKVPool(MHATokenToKVPool):
+    """MHA pool whose per-layer K and V are stored head-major, [heads][slots][dim].
+
+    Each buffer is the usual [slots, heads, dim] tensor as a strided view (strides
+    (dim, slots * dim, 1)), so slot-indexed reads and writes through it are
+    layout-correct and stride-aware kernels read it unchanged; byte (slot s, head h,
+    dim d) is (h * slots + s) * dim + d, the layout the gfx1250 Muse decode kernels
+    detect. Same bytes per slot as NHD. Paths that address flat slot rows (the
+    tiled slot copy, store_cache, prefix-valid commit, PD and host-pool transfer)
+    are replaced or refused here.
+    """
+
+    def __init__(
+        self,
+        *args,
+        enable_kv_cache_copy: bool = False,
+        **kwargs,
+    ):
+        # The tiled slot copy takes stride(0) as the row width; moves use the
+        # strided native move instead.
+        super().__init__(*args, enable_kv_cache_copy=False, **kwargs)
+
+    def _create_buffers(self):
+        if (
+            self.is_quantized_kv_cache
+            or self.post_capture_active
+            or self.use_hnd
+            or self.kv_cache_layout != "nhd"
+        ):
+            raise NotImplementedError(
+                "the head-major KV pool takes an unquantized, statically allocated "
+                f"NHD-shaped pool; got layout {self.kv_cache_layout!r}, "
+                f"quantized={self.is_quantized_kv_cache}, "
+                f"post_capture={self.post_capture_active}"
+            )
+        super()._create_buffers()
+
+    def _create_buffers_normal(self):
+        rows = self.size + self.page_size
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.enable_custom_mem_pool
+                else nullcontext()
+            ):
+                self.k_buffer = [
+                    _head_major_zeros(
+                        rows=rows,
+                        head_num=self.head_num,
+                        head_dim=self.head_dim,
+                        dtype=self.store_dtype,
+                        device=self.device,
+                    )
+                    for _ in range(self.layer_num)
+                ]
+                self.v_buffer = [
+                    _head_major_zeros(
+                        rows=rows,
+                        head_num=self.head_num,
+                        head_dim=self.v_head_dim,
+                        dtype=self.store_dtype,
+                        device=self.device,
+                    )
+                    for _ in range(self.layer_num)
+                ]
+
+    def set_kv_buffer(self, *args, dcp_kv_mask=None, **kwargs):
+        if dcp_kv_mask is not None:
+            raise NotImplementedError(
+                "dcp_kv_mask writes flat slot rows; unsupported on the head-major pool"
+            )
+        super().set_kv_buffer(*args, **kwargs)
+
+    def _store_kv_layer(
+        self,
+        layer_idx: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+    ):
+        # store_cache writes flat slot rows; index through the strided views instead.
+        self.k_buffer[layer_idx][loc] = cache_k.reshape(
+            -1, self.head_num, self.head_dim
+        )
+        self.v_buffer[layer_idx][loc] = cache_v.reshape(
+            -1, self.head_num, self.v_head_dim
+        )
+
+    def _move_kv_cache_impl(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        move_kv_cache_native(self.k_buffer, self.v_buffer, tgt_loc, src_loc)
+
+    def set_kv_buffer_prefix_valid(self, *args, **kwargs):
+        raise NotImplementedError(
+            "prefix-valid commit writes flat slot rows; unsupported on the "
+            "head-major pool"
+        )
+
+    def get_contiguous_buf_infos(self):
+        raise NotImplementedError(
+            "PD KV transfer registers flat slot rows; unsupported on the "
+            "head-major pool"
+        )
+
+    def get_device_pool_infos(self):
+        raise NotImplementedError(
+            "host KV pools (hicache) copy flat slot rows; unsupported on the "
+            "head-major pool"
+        )
+
+
 class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
     """MHA KV cache pool for MXFP8 block-scaled FP8.
 

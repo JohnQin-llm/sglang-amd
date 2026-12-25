@@ -12,7 +12,9 @@ import triton.language as tl
 
 
 # The int arguments that vary with the batch are not specialized, so one compile serves every batch (and a warm-up
-# compiles it); they only enter index arithmetic, so the results are the same either way.
+# compiles it); they only enter index arithmetic, so the results are the same either way. The cache is addressed by
+# its strides, so a head-major pool (storage [KV heads][slots][D] seen as the [pages, page, KV heads, D] view, head
+# stride slots * D) gathers the same bytes as the NHD pool; on NHD the addresses equal the old slot * KW + c ones.
 @triton.jit(do_not_specialize=["pt_stride"])
 def _gather_kv_kernel(
     KC,
@@ -23,7 +25,14 @@ def _gather_kv_kernel(
     SEQ,
     CU_K,
     pt_stride,
+    k_s0,
+    k_s1,
+    k_s2,
+    v_s0,
+    v_s1,
+    v_s2,
     KW: tl.constexpr,
+    D: tl.constexpr,
     PAGE: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
@@ -36,18 +45,23 @@ def _gather_kv_kernel(
     t = pid * BLOCK_T + tl.arange(0, BLOCK_T)
     live = t < n
     page = tl.load(PT + b * pt_stride + t // PAGE, mask=live, other=0).to(tl.int64)
-    slot = page * PAGE + t % PAGE
+    off = (t % PAGE).to(tl.int64)
     c = tl.arange(0, KW)
-    src = slot[:, None] * KW + c[None, :]
+    h = (c // D).to(tl.int64)
+    dd = c % D
+    ksrc = page[:, None] * k_s0 + off[:, None] * k_s1 + (h * k_s2 + dd)[None, :]
+    vsrc = page[:, None] * v_s0 + off[:, None] * v_s1 + (h * v_s2 + dd)[None, :]
     dst = (base + t).to(tl.int64)[:, None] * KW + c[None, :]
-    tl.store(KO + dst, tl.load(KC + src, mask=live[:, None]), mask=live[:, None])
-    tl.store(VO + dst, tl.load(VC + src, mask=live[:, None]), mask=live[:, None])
+    tl.store(KO + dst, tl.load(KC + ksrc, mask=live[:, None]), mask=live[:, None])
+    tl.store(VO + dst, tl.load(VC + vsrc, mask=live[:, None]), mask=live[:, None])
 
 
 def gather_paged_kv(k_paged, v_paged, page_table, seq_lens, cu_k, total_k, max_k, block_t=64):
     """Contiguous [total_k, KV heads, D] copies of every request's keys / values [0, seq_lens[b]) from the paged
-    cache; request b lands at rows [cu_k[b], cu_k[b + 1])."""
+    cache [pages, page, KV heads, D] (any strides with a unit D stride: NHD or head-major); request b lands at rows
+    [cu_k[b], cu_k[b + 1])."""
     _, page, hk, d = k_paged.shape
+    assert k_paged.stride(3) == 1 and v_paged.stride(3) == 1
     ko = torch.empty((total_k, hk, d), dtype=k_paged.dtype, device=k_paged.device)
     vo = torch.empty_like(ko)
     grid = (triton.cdiv(max_k, block_t), seq_lens.numel())
@@ -60,7 +74,14 @@ def gather_paged_kv(k_paged, v_paged, page_table, seq_lens, cu_k, total_k, max_k
         seq_lens,
         cu_k,
         page_table.stride(0),
+        k_paged.stride(0),
+        k_paged.stride(1),
+        k_paged.stride(2),
+        v_paged.stride(0),
+        v_paged.stride(1),
+        v_paged.stride(2),
         KW=hk * d,
+        D=d,
         PAGE=page,
         BLOCK_T=block_t,
         num_warps=4,

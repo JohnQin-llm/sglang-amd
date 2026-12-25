@@ -694,6 +694,9 @@ class Envs:
     # HND KV layout folds (page, head) into one paged index for per-kv-head sparse
     # page tables (DP attn); paged backends like trtllm_mha consume it directly.
     SGLANG_USE_HND_KVCACHE = EnvBool(False)
+    # Hybrid SWA targets: full-attention K/V stored head-major ([heads][slots][dim]),
+    # seen as strided [slots, heads, dim] views; NHD's bytes. Unrelated to HND above.
+    SGLANG_USE_HEAD_MAJOR_FULL_KVCACHE = EnvBool(False)
     # --enable-kv-cache-sharding: allocate single-node prefix gather scratch
     # with PyTorch symmetric memory and gather it on copy engines through its
     # CUDA multicast mapping (MulticastAllGather). Without multicast the

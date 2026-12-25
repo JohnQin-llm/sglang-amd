@@ -2102,6 +2102,9 @@ class AiterAttnBackend(AttentionBackend):
             and layer.logit_cap == 0.0
             and q.dtype == torch.bfloat16
             and k_cache.dtype == v_cache.dtype == fp8_dtype == torch.float8_e4m3fn
+            # its fused K/V store asserts a contiguous (NHD) pool; a head-major pool takes the strided Triton path
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
             and layer.k_scale is None
             and layer.v_scale is None
             and k_descale is self.k_scale
