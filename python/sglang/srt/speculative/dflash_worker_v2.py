@@ -188,6 +188,7 @@ from sglang.srt.utils import (
     is_npu,
     is_xpu,
 )
+from sglang.srt.utils.device import is_gfx1250_supported
 
 _is_npu = is_npu()
 
@@ -412,6 +413,9 @@ _MUSE_DRAFT_FULL_EMBED = os.environ.get("SGLANG_MUSE_DRAFT_FULL_EMBED", "0") == 
 # prep, the full-table noise embedding into the draft graph's input_embeds slot and the compact rebuild
 # (kernels/ops/speculative/dflash_draft_prep.py; integer arithmetic and copies, bitwise the three launches').
 _MUSE_DRAFT_PREP_ONE = os.environ.get("SGLANG_MUSE_DRAFT_PREP_ONE", "0") == "1"
+# R6K PA1 (HIP): a sparse sampled verify's support merge, accept, cutoff zeros, commit and relay scatters in one
+# launch after the served pack + all-gather (dflash_sparse_commit_gfx1250; every output bitwise the served chain's).
+_MUSE_R6K_PA1 = os.environ.get("SGLANG_MUSE_R6K_PA1", "0") == "1"
 
 
 def _gfx1250_select_static_ok(draft_model) -> bool:
@@ -1031,6 +1035,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_block_end_buf: Optional[torch.Tensor] = None  # [cap_bs]
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        # SGLANG_MUSE_R6K_PA1: the tickets, and the accept PA1 left for _accept_block in this step.
+        self._r6k_state = None
+        self._r6k_accept: Optional[tuple] = None
+        self._r6k_pa1_logged = False
+        self._r6k_pa1_refused = False
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
@@ -1083,6 +1092,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
         self._logged_aux_graph_mismatch = False
+        self._logged_sim_sampled_verify = False
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
@@ -1280,11 +1290,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             return self._selector_sample is None
         if not self._sharded_greedy_logits:
             return False
-        # A sampling batch whose accept is the argmax anyway: a simulated acceptance
-        # overrides it, and without a sampling verify kernel it falls back to greedy.
-        return SIMULATE_ACC_LEN > 0 or (
-            self._selector_sample is None and not is_dflash_sampling_verify_available()
-        )
+        # A sampling batch whose accept is the argmax anyway: without a sampling verify kernel it falls back to greedy.
+        # A simulated acceptance (SGLANG_SIMULATE_ACC_LEN) still runs the real verify; the harness overrides it after.
+        return self._selector_sample is None and not is_dflash_sampling_verify_available()
 
     @property
     def spec_v2_attn_backends(self) -> tuple:
@@ -1527,9 +1535,59 @@ class DFlashWorkerV2(BaseSpecWorker):
         torch.cuda.synchronize()
         return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base_bytes
 
+    def _prewarm_r6k_pa1(self) -> None:
+        """Compile SGLANG_MUSE_R6K_PA1's launch at the sparse verify's top_k cap for one and two requests, with and
+        without the relay scatters, on scratch buffers and without a collective."""
+        from sglang.kernels.ops.speculative.dflash_sparse_commit_gfx1250 import SparseCommitState, sparse_commit
+        from sglang.kernels.ops.speculative.dflash_sparse_verify import shard_topk_width
+
+        world = get_parallel().tp_group.world_size
+        target_lp = self._target_logits_processor
+        top_k = 64
+        w = shard_topk_width(top_k)
+        if w * world > target_lp.vocab_size:
+            return
+        block, ks, dev = int(self.block_size), self.selector.top_k, self.device
+        state = SparseCommitState(dev)
+        for bs in (1, 2):
+            i64 = lambda *shape: torch.zeros(shape, dtype=torch.int64, device=dev)  # noqa: E731
+            for relay in (True, False):
+                sparse_commit(
+                    gathered=torch.zeros((world * bs * block, 2 * w), dtype=torch.int32, device=dev),
+                    world=world,
+                    softcap=target_lp.final_logit_softcapping,
+                    max_top_k=top_k,
+                    candidates=i64(bs, block),
+                    q_ids=i64(bs, block - 1, ks),
+                    q_vals=torch.zeros((bs, block - 1, ks), dtype=torch.float32, device=dev),
+                    temperatures=torch.ones((bs, 1), dtype=torch.float32, device=dev),
+                    top_ks=torch.full((bs,), top_k, dtype=torch.int32, device=dev),
+                    vocab_size=target_lp.vocab_size,
+                    uniform_samples=torch.zeros((bs, block - 1), dtype=torch.float32, device=dev),
+                    uniform_samples_final=torch.zeros((bs,), dtype=torch.float32, device=dev),
+                    prefix_lens=i64(bs),
+                    out_tokens=i64(bs, block),
+                    accept_lens_out=torch.zeros((bs,), dtype=torch.int32, device=dev),
+                    new_seq_lens_out=i64(bs),
+                    state=state,
+                    future_indices=i64(bs) if relay else None,
+                    relay_seq_lens=i64(bs) if relay else None,
+                    relay_tokens=i64(bs) if relay else None,
+                )
+
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
+        # HIP has no sampling-verify prewarm below; compile the sparse verify here (no collective, same on every rank).
+        if is_hip() and self._hosts_draft and self._sparse_verify is not None and self.selector is not None:
+            self._sparse_verify.prewarm(
+                device=self.device,
+                block_size=int(self.block_size),
+                selector_top_k=self.selector.top_k,
+                tp_group=get_parallel().tp_group,
+            )
+            if self._r6k_pa1_ok():
+                self._prewarm_r6k_pa1()
         # gfx950 prewarms the sampler without graph-pool borrowing; KV is sized before capture.
         if (
             not self._hosts_draft
@@ -3569,6 +3627,115 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _r6k_pa1_ok(self) -> bool:
+        """SGLANG_MUSE_R6K_PA1 serves this worker's sparse sampled steps: gfx1250 (its hand-off between programs relies
+        on SCOPE_DEV stores / loads reaching across XCDs), the Triton commit in use, no selector TP sync (the
+        launch's accept outputs are final)."""
+        return (
+            _MUSE_R6K_PA1
+            and is_gfx1250_supported()
+            and self._sparse_verify is not None
+            and self._use_triton_accept_bonus
+            and not self._tp_sync.enabled(SpecTpSyncSite.DFLASH_SELECTOR)
+        )
+
+    def _r6k_sparse_commit(
+        self,
+        *,
+        logits_shard: torch.Tensor,
+        max_top_k: int,
+        candidates: torch.Tensor,
+        sampling_info,
+        prefix_lens: torch.Tensor,
+        future_indices: torch.Tensor,
+    ) -> SparseSupport:
+        """(SGLANG_MUSE_R6K_PA1) DFlashSparseVerify.support's pack and all-gather as served, then the merge, the
+        accept (DFlashSparseVerify.accept's two draws: no draw runs between their served place and this one), the
+        cutoff zeros, the commit and the relay scatters in one launch. Returns the merged support; the accept waits
+        in ``_r6k_accept`` for ``_accept_block``. Where the launch does not apply, the served merge runs and the
+        accept stays served."""
+        from sglang.kernels.ops.speculative.dflash_sparse_commit_gfx1250 import (
+            SparseCommitState,
+            sparse_commit,
+            sparse_commit_applies,
+        )
+        from sglang.kernels.ops.speculative.dflash_sparse_verify import (
+            merge_shard_topk,
+            pack_shard_topk,
+        )
+
+        tp_group = get_parallel().tp_group
+        target_lp = self._target_logits_processor
+        num_rows, shard_width = logits_shard.shape
+        local = pack_shard_topk(
+            logits_shard, max_top_k=max_top_k, col_offset=tp_group.rank_in_group * shard_width
+        )
+        gathered = torch.empty(
+            (tp_group.world_size * num_rows, local.shape[1]), dtype=local.dtype, device=local.device
+        )
+        tp_group.all_gather_into_tensor(gathered, local)
+        candidate_ids, q_rows = self._selector_sample
+        q_vals = q_rows.float()
+        if not sparse_commit_applies(
+            gathered=gathered,
+            world=tp_group.world_size,
+            max_top_k=max_top_k,
+            candidates=candidates,
+            q_ids=candidate_ids,
+            q_vals=q_vals,
+            vocab_size=target_lp.vocab_size,
+        ):
+            # (the same on every rank: shapes and dtypes only); this step only
+            if not self._r6k_pa1_refused:
+                self._r6k_pa1_refused = True
+                logger.warning("SGLANG_MUSE_R6K_PA1: a sparse step's layout is not the launch's; that step runs served.")
+            return merge_shard_topk(
+                gathered, world=tp_group.world_size, softcap=target_lp.final_logit_softcapping, max_top_k=max_top_k
+            )
+        bs, block = candidates.shape
+        uniform_samples = torch.rand((bs, block - 1), dtype=torch.float32, device=candidates.device)
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=candidates.device)
+        self._sparse_verify.verify_ct += 1
+        _, accept_lens, _, accept_tokens, new_seq_lens = self._next_accept_bonus_buffers(bs)
+        relay = self._commit_relay
+        if relay is None or not relay.adopted:
+            relay = None
+        if self._r6k_state is None:
+            self._r6k_state = SparseCommitState(candidates.device)
+        sup_vals, sup_ids, num_correct, bonus, cap_trim = sparse_commit(
+            gathered=gathered,
+            world=tp_group.world_size,
+            softcap=target_lp.final_logit_softcapping,
+            max_top_k=max_top_k,
+            candidates=candidates,
+            q_ids=candidate_ids,
+            q_vals=q_vals,
+            temperatures=sampling_info.temperatures,
+            top_ks=sampling_info.top_ks,
+            vocab_size=target_lp.vocab_size,
+            uniform_samples=uniform_samples,
+            uniform_samples_final=uniform_samples_final,
+            prefix_lens=prefix_lens,
+            out_tokens=accept_tokens,
+            accept_lens_out=accept_lens,
+            new_seq_lens_out=new_seq_lens,
+            state=self._r6k_state,
+            future_indices=None if relay is None else future_indices,
+            relay_seq_lens=None if relay is None else relay.new_seq_lens,
+            relay_tokens=None if relay is None else relay.output_tokens,
+        )
+        self._r6k_accept = (num_correct, bonus, cap_trim, accept_lens, accept_tokens, new_seq_lens)
+        if not self._r6k_pa1_logged and get_parallel().tp_rank == 0:
+            self._r6k_pa1_logged = True
+            logger.info(
+                "R6K PA1: a sparse sampled verify's merge, accept and commit run in one launch (relay scatters %s)",
+                "on" if relay is not None else "off",
+            )
+        if relay is not None:
+            # publish / stash skip the scatters the launch made (as after dflash_verify_commit's relay scatters)
+            self._commit_relay_pending = (new_seq_lens, new_seq_lens._version, bonus, bonus._version)
+        return sup_vals, sup_ids
+
     def _accept_block(
         self,
         *,
@@ -3591,7 +3758,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         accept_tokens = None
         new_seq_lens = None
         cap_trim_lens = None
-        if sparse_support is not None:
+        if sparse_support is not None and self._r6k_accept is not None:
+            # SGLANG_MUSE_R6K_PA1 ran the accept and its commit with the support (_r6k_sparse_commit).
+            assert cutoff_verify_lens is None
+            (
+                num_correct_drafts,
+                bonus_tokens,
+                cap_trim_lens,
+                accept_lens,
+                accept_tokens,
+                new_seq_lens,
+            ) = self._r6k_accept
+            self._r6k_accept = None
+        elif sparse_support is not None:
             assert cutoff_verify_lens is None
             selector_candidate_ids, selector_q_rows = self._selector_sample
             num_correct_drafts, bonus_tokens = self._sparse_verify.accept(
@@ -4614,6 +4793,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # support (sparse verify), or the gather finishes.
         argmax_on_shard = False
         sparse_on_shard = False
+        self._r6k_accept = None
         logits_layout = logits_output.next_token_logits_layout
         if (
             target_lp is not None
@@ -4635,6 +4815,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if not (argmax_on_shard or sparse_on_shard):
                 target_lp.materialize_deferred_logits(logits_output)
+                if (
+                    SIMULATE_ACC_LEN > 0
+                    and not self._logged_sim_sampled_verify
+                    and not verify.batch.sampling_info.facts.all_greedy
+                ):
+                    self._logged_sim_sampled_verify = True
+                    logger.info(
+                        "DFlash simulated acceptance: a sampled batch runs the real verify (gathered logits, "
+                        "sampling accept), then the forced counts"
+                    )
 
         logits, info = verify.adjust(
             logits_output,
@@ -4681,11 +4871,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict = target_lp.deferred_argmax(logits, parts=argmax_parts)
         elif sparse_on_shard:
             # Eligible batches edit no logits, so `logits` is the model's shard.
-            sparse_support = self._sparse_verify.support(
-                tp_group=get_parallel().tp_group,
-                logits_shard=logits,
-                max_top_k=draft_input.max_top_k,
-            )
+            if self._r6k_pa1_ok():
+                sparse_support = self._r6k_sparse_commit(
+                    logits_shard=logits,
+                    max_top_k=draft_input.max_top_k,
+                    candidates=draft_tokens,
+                    sampling_info=info,
+                    prefix_lens=prefix_lens,
+                    future_indices=batch.req_pool_indices,
+                )
+            else:
+                sparse_support = self._sparse_verify.support(
+                    tp_group=get_parallel().tp_group,
+                    logits_shard=logits,
+                    max_top_k=draft_input.max_top_k,
+                )
             if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
                 target_predict = target_lp.deferred_argmax(logits).view(
                     bs, int(self.block_size)

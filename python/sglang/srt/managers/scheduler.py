@@ -8172,6 +8172,17 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
 
 
+# Below the tokenizer's 15 s grace before SIGKILL (_SCHEDULER_EXIT_TIMEOUT_SECS).
+_TEARDOWN_STACK_DUMP_SECS = 8
+
+
+def _run_teardown_step(*, name: str, step: Callable[[], None]) -> None:
+    start = time.monotonic()
+    logger.info(f"Scheduler teardown: {name}")
+    step()
+    logger.info(f"Scheduler teardown: {name} done in {time.monotonic() - start:.2f}s")
+
+
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -8255,6 +8266,10 @@ def run_scheduler_process(
                 pass
     finally:
         if scheduler is not None:
+            if scheduler.gracefully_exit:
+                # A step that waits on a peer hangs until the tokenizer's SIGKILL;
+                # dump every thread's stack before that, without a signal.
+                faulthandler.dump_traceback_later(_TEARDOWN_STACK_DUMP_SECS, exit=False)
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()
@@ -8265,10 +8280,18 @@ def run_scheduler_process(
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
-                scheduler.release_host_resources()
-                close_custom_all_reduce()
+                _run_teardown_step(
+                    name="release_host_resources", step=scheduler.release_host_resources
+                )
+                _run_teardown_step(
+                    name="close_custom_all_reduce", step=close_custom_all_reduce
+                )
                 # Last: anything above may still need a working communicator.
-                abort_distributed_environment()
+                _run_teardown_step(
+                    name="abort_distributed_environment",
+                    step=abort_distributed_environment,
+                )
+                faulthandler.cancel_dump_traceback_later()
 
     # SubprocessWatchdog treats exit code 0 as a clean shutdown, so a crash must not exit 0.
     if hit_exception:

@@ -917,6 +917,15 @@ class Envs:
     # Launch on node_rank >= 1 blocks until its schedulers exit; False returns
     # instead, for an Engine used as a Python API.
     SGLANG_BLOCK_NONZERO_RANK_CHILDREN = EnvBool(True)
+    # node_rank >= 1 supervisor (multi-node TP; ATOM's per-node supervisor): the launcher watches node 0's dist-init
+    # TCPStore and, once node 0 is gone (POLL_S apart, MISSES failed probes in a row) or SIGTERM_GRACE_S after its own
+    # SIGTERM, sends ONE SIGTERM to each of this node's schedulers, waits EXIT_WAIT_S and never sends SIGKILL.
+    # Off: node_rank >= 1 waits for rank 0's ShutdownReq only (the orchestrator is the backstop).
+    SGLANG_FOLLOWER_SUPERVISOR = EnvBool(False)
+    SGLANG_FOLLOWER_SUPERVISOR_POLL_S = EnvFloat(5.0)
+    SGLANG_FOLLOWER_SUPERVISOR_MISSES = EnvInt(3)
+    SGLANG_FOLLOWER_SUPERVISOR_SIGTERM_GRACE_S = EnvFloat(180.0)
+    SGLANG_FOLLOWER_SUPERVISOR_EXIT_WAIT_S = EnvFloat(60.0)
     # Comma-separated bundle indices for Ray Custom PG mode (e.g., "0,1,2,7").
     SGLANG_RAY_BUNDLE_INDICES = EnvStr("")
     # Override the distributed init method used by torch.distributed.init_process_group.
