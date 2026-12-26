@@ -391,6 +391,10 @@ _MUSE_DRAFT_HEAD_FUSE = os.environ.get("SGLANG_MUSE_DRAFT_HEAD_FUSE", "0") == "1
 # (with SGLANG_MUSE_DRAFT_HEAD_FUSE) the local top-k's chunk stage folded into the lm_head GEMM's epilogue
 # (dflash_select_gfx1250.lmhead_proj_topk): one launch after the GEMM instead of two, same packed rows.
 _MUSE_DRAFT_TOPK_TILES = _MUSE_DRAFT_HEAD_FUSE and os.environ.get("SGLANG_MUSE_DRAFT_TOPK_TILES", "0") == "1"
+# (default off) A one-request decode step runs the draft's context projection (the monokernel's D-FC) and the fused K / V
+# projection + norm / RoPE on a side stream as soon as the verify graph is out, beside the sparse accept on the main stream;
+# only the prefix-valid K / V store waits for the accept. The same launches on the same inputs: bitwise.
+_MUSE_DFC_EARLY = os.environ.get("SGLANG_MUSE_DFC_EARLY", "0") == "1"
 # draft rows (bs x gamma) the gfx1250 selection serves
 _GFX1250_SELECT_ROWS = 64
 # Decode draft prep: the compact draft lengths + suffix starts (10 small torch launches) folded into one chunked
@@ -1185,6 +1189,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._aux_stream: Optional[torch.cuda.Stream] = None
         self._aux_done: Optional[torch.cuda.Event] = None
+        self._early_fc_stream: Optional[torch.cuda.Stream] = None
+        self._early_fc_done: Optional[torch.cuda.Event] = None
         if self._aux_overlap:
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._init_verify_planner()
@@ -3232,7 +3238,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         swa_cache_loc: Optional[torch.Tensor] = None,
         corrector_locs: Optional[torch.Tensor] = None,
         preprojected: Optional[torch.Tensor] = None,
+        early_kv: Optional[list] = None,
     ) -> None:
+        if early_kv is not None:
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                self._append_target_hidden_fused(
+                    ctx_hidden=None,
+                    ctx_positions=positions,
+                    ctx_cache_loc=cache_loc,
+                    ctx_swa_cache_loc=swa_cache_loc,
+                    ctx_cache_loc_2d=cache_loc_2d,
+                    commit_lens=commit_lens,
+                    early_kv=early_kv,
+                )
+            return
         if preprojected is not None:
             # SGLANG_MUSE_ONE_GATHER: project_target_hidden(target_hidden), already computed
             self._append_target_hidden_to_draft_kv_by_loc(
@@ -3317,6 +3336,40 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._aux_pending = False
 
     @in_draft_model_scope
+    def _start_early_fc(self, target_hidden: torch.Tensor, positions: torch.Tensor) -> Optional[list]:
+        """SGLANG_MUSE_DFC_EARLY: the target hidden's K / V rows for every draft layer, computed on a side stream; None where
+        the append does not take the fused decode path. ``_finish_early_fc`` joins the stream and stores them."""
+        helper = self._fused_kv_helper
+        if (
+            not self._use_fused_kv_materialize
+            or helper is None
+            or self._aux_graph_runner is not None
+            or self.corrector is not None
+            or self.lilicorr is not None
+            or "project_target_hidden" not in vars(self.draft_model)
+        ):
+            return None
+        if self._early_fc_stream is None:
+            self._early_fc_stream = torch.cuda.Stream(device=self.device)
+            self._early_fc_done = torch.cuda.Event()
+            logger.info("SGLANG_MUSE_DFC_EARLY: draft context projection beside the accept")
+        side = self._early_fc_stream
+        side.wait_stream(torch.cuda.current_stream(self.device))
+        kv = []
+        with (
+            torch.cuda.stream(side),
+            torch.inference_mode(),
+            draft_tp_context(self.draft_parallel_layout),
+        ):
+            helper.materialize(
+                ctx_hidden=self.draft_model.project_target_hidden(target_hidden),
+                positions=positions,
+                write_layer_kv=lambda i, k, v: kv.append((k, v)),
+            )
+        self._early_fc_done.record(side)
+        return kv
+
+    @in_draft_model_scope
     def _append_target_hidden_sequential(
         self,
         ctx_hidden: torch.Tensor,
@@ -3368,6 +3421,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 attn.attn.v_scale,
             )
 
+    @in_draft_model_scope
     def _append_target_hidden_fused(
         self,
         ctx_hidden: torch.Tensor,
@@ -3376,8 +3430,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         ctx_cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         ctx_swa_cache_loc: Optional[torch.Tensor] = None,
+        early_kv: Optional[list] = None,
     ) -> None:
-        """Fused KV materialization using batched projection + Triton kernel."""
+        """Fused KV materialization using batched projection + Triton kernel. ``early_kv``: ``_start_early_fc``'s rows, only
+        stored here."""
         token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
@@ -3430,6 +3486,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             and commit_lens is not None
             and not torch.cuda.is_current_stream_capturing()
         ):
+            if early_kv is not None:
+                torch.cuda.current_stream(self.device).wait_event(self._early_fc_done)
+                for layer_idx, (cache_k, cache_v) in enumerate(early_kv):
+                    _write_layer_kv(layer_idx, cache_k, cache_v)
+                return
             self._fused_kv_helper.materialize(
                 ctx_hidden=ctx_hidden,
                 positions=ctx_positions,
@@ -4956,6 +5017,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             kv_weight_version_record = target_out.kv_weight_version_record
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        early_kv = None
+        if _MUSE_DFC_EARLY and bs == 1 and layout is None and logits_output.hidden_states is not None:
+            early_hidden, _ = self._split_target_hidden(logits_output.hidden_states)
+            early_kv = self._start_early_fc(
+                early_hidden.reshape(-1, early_hidden.shape[-1])[: int(self.block_size)], positions
+            )
         target_lp = self._target_logits_processor
         # Deferred vocab shard: the accept reads its argmax only, or its top-k
         # support (sparse verify), or the gather finishes.
@@ -5162,6 +5229,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             ):
                 preprojected = self.draft_model.hidden_norm(one_gather_fc[1])
         self._append_target_hidden_decode(
+            early_kv=early_kv,
             preprojected=preprojected,
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
