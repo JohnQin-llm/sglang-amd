@@ -412,6 +412,10 @@ _MUSE_VERIFY_COMMIT_FUSED = os.environ.get("SGLANG_MUSE_VERIFY_COMMIT_FUSED", "0
 # kernel's extra programs unpack the fc slices feature-major (the copy all_gather(dim=-1) made). Same bytes as the
 # draft class's own project_target_hidden; off where the draft instance replaces it (the monokernel's sharded D-FC).
 _MUSE_ONE_GATHER = os.environ.get("SGLANG_MUSE_ONE_GATHER", "0") == "1"
+# SGLANG_MUSE_SIM_TOP1 (default 0): simulated acceptance with real draft tokens needs the target's argmax rows. A sampled
+# verify's sparse support already holds them (its first column), so the second pass over the logits shard and its
+# all-gather (~20 us a step that real acceptance never runs) are skipped.
+_MUSE_SIM_TOP1 = os.environ.get("SGLANG_MUSE_SIM_TOP1", "0") == "1"
 # With SGLANG_MUSE_ONE_GATHER: the fc slice's split-K partial sum rides in the argmax final launch (same bits, one
 # launch less) where both take their two-launch paths.
 _MUSE_ONE_GATHER_MERGE = _MUSE_ONE_GATHER and (
@@ -5122,9 +5126,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                     max_top_k=draft_input.max_top_k,
                 )
             if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
-                target_predict = target_lp.deferred_argmax(logits).view(
-                    bs, int(self.block_size)
-                )
+                if _MUSE_SIM_TOP1:
+                    # the support's first column (sorted descending) is the row's argmax
+                    target_predict = sparse_support[1][:, 0].to(torch.int64)
+                else:
+                    target_predict = target_lp.deferred_argmax(logits)
+                target_predict = target_predict.view(bs, int(self.block_size))
         accept = self._accept_block(
             candidates=draft_tokens,
             next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
